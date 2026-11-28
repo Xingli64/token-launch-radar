@@ -51,6 +51,15 @@ $('stats').innerHTML = [
   ['Trading, set aside', R.live_size],
 ].map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
 
+// The signal band: the board's own aggregates, computed by the program from the same snapshot.
+$('signal').innerHTML = [
+  ['Watchlist TVL on the board', money(R.watchlist_tvl_usd)],
+  ['Total implied value, all rows', money(R.implied_total_usd)],
+  ['Median peer multiple', mult(R.global_multiple)],
+  ['Strong movers, 7d change of +20% or more', R.strong_movers],
+  ['Snapshot data as of', R.as_of],
+].map(([k, v]) => `<div><span class="sl">${esc(k)}</span><span class="sv">${esc(v)}</span></div>`).join('');
+
 const cats = [...new Set(R.rows.map((r) => r.category).filter(Boolean))].sort();
 $('cat').innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option>${esc(c)}</option>`).join('');
 const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
@@ -71,6 +80,13 @@ document.querySelectorAll('#board th.sortable').forEach((th) => {
 });
 
 // ---------------------------------------------------------------- the board
+
+// Relative bars behind the two money columns: log-scaled against the board's own maxima, so a
+// $12B row and a $6M row both read at a glance without the small one vanishing.
+const maxTvl = Math.max(...R.rows.map((r) => r.tvl_usd));
+const maxImplied = Math.max(...R.rows.map((r) => r.implied_value_usd));
+const barW = (v, max) => Math.max(2, Math.round((100 * Math.log10(v + 1)) / Math.log10(max + 1)));
+const barCell = (v, max, cls) => `<i class="cb ${cls}" style="width:${barW(v, max)}%"></i><span>${money(v)}</span>`;
 
 function visible() {
   let rows = R.rows.filter((r) =>
@@ -104,9 +120,9 @@ function render() {
       <td class="num">${r.rank}</td>
       <td class="name">${esc(r.name)}${r.watchlist ? '<span class="watchmark">WATCHLIST</span>' : ''}<span class="slug">${esc(r.slug)}</span></td>
       <td>${esc(r.category ?? '—')}</td>
-      <td class="num">${money(r.tvl_usd)}</td>
+      <td class="num cell">${barCell(r.tvl_usd, maxTvl, 'tvl')}</td>
       <td class="num">${pct(r.change_7d)}</td>
-      <td class="num">${money(r.implied_value_usd)}</td>
+      <td class="num cell">${barCell(r.implied_value_usd, maxImplied, 'imp')}</td>
       <td class="num">${mult(r.implied_per_tvl)}</td>
       <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</td>
     </tr>`).join('');
@@ -119,6 +135,37 @@ function render() {
 
 function factor(label, value, widthPct, why) {
   return `<div class="factor"><span>${esc(label)}</span><span class="bar"><i style="width:${Math.max(2, Math.min(100, widthPct))}%"></i></span><span class="val">${esc(value)}</span><span class="why">${esc(why)}</span></div>`;
+}
+
+/** The model's evidence, laid out: the category's tokenised peers, their median, and this row against them. */
+function peerSection(r) {
+  if (!r.peers || r.peers.length === 0) {
+    return `<div class="peers">
+      <h3>Peer evidence</h3>
+      <p class="note">No protocol in ${esc(r.category ?? 'this category')} records a token in the snapshot, so there is no
+      category evidence to show: this row is valued at the global median multiple, ${mult(r.peer_multiple)}, taken from
+      ${r.peer_count} tokenised protocols across all categories.</p>
+    </div>`;
+  }
+  const usedCategory = r.peer_scope.startsWith('category');
+  const capNote = r.category_peers > r.peers.length
+    ? `<p class="note">The ${r.peers.length} largest of the category's ${r.category_peers} tokenised peers by market cap are shown; the median is taken over all ${r.category_peers}.</p>`
+    : '';
+  const fallback = usedCategory ? '' : `<p class="note">${esc(r.name)} is valued at the global median, ${mult(r.peer_multiple)}: its own
+    category has only ${r.category_peers} tokenised peer${r.category_peers === 1 ? '' : 's'} in the snapshot, fewer than the
+    ${R.model.min_peers} the model needs before it trusts a category median of its own.</p>`;
+  return `<div class="peers">
+    <h3>Peer evidence — tokenised ${esc(r.category ?? '')} protocols</h3>
+    <table>
+      <thead><tr><th>Protocol</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Mcap / TVL</th></tr></thead>
+      <tbody>
+        ${r.peers.map((p) => `<tr><td class="name">${esc(p.name)}</td><td class="num">${money(p.tvl_usd)}</td><td class="num">${money(p.mcap_usd)}</td><td class="num">${mult(p.multiple)}</td></tr>`).join('')}
+        <tr class="medianrow"><td>Median of ${r.category_peers} peer${r.category_peers === 1 ? '' : 's'}</td><td class="num">—</td><td class="num">—</td><td class="num">${mult(r.category_median ?? r.peer_multiple)}</td></tr>
+        <tr class="selfrow"><td class="name">${esc(r.name)} — this protocol, at its implied value</td><td class="num">${money(r.tvl_usd)}</td><td class="num">${money(r.implied_value_usd)}</td><td class="num">${mult(r.implied_per_tvl)}</td></tr>
+      </tbody>
+    </table>
+    ${capNote}${fallback}
+  </div>`;
 }
 
 function showDetail() {
@@ -149,6 +196,7 @@ function showDetail() {
       ${factor('Breadth factor', mult(r.breadth_factor), (r.breadth_factor - 0.98) * 500, `Live on ${r.chains.length} chain${r.chains.length === 1 ? '' : 's'}: ${esc(r.chains.join(', ') || 'none recorded')}. Each extra chain past the first adds 3%, up to five.`)}
       <p class="note">Implied value = TVL x peer multiple x growth factor x maturity factor x breadth factor, rounded to whole dollars. Every input is a field of the sealed snapshot; no protocol is named anywhere in the model.</p>
     </div>
+    ${peerSection(r)}
     <div class="plan">
       <h3>Farm plan for ${esc(r.name)}</h3>
       <ol>${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
@@ -174,6 +222,7 @@ $('liverows').innerHTML = R.live.map((r) => `
 // ---------------------------------------------------------------- methodology
 
 const M = R.model;
+const maxCatMult = Math.max(...R.categories.map((c) => c.multiple));
 $('method').innerHTML = `
   <h2>Methodology — model ${esc(R.model_version)}</h2>
   <p>The starter model for this bounty values every protocol at one flat multiple of its TVL. This radar
@@ -202,8 +251,8 @@ $('method').innerHTML = `
   every row — no protocol is named in the model, and the board's order is the model's order.</p>
   <h3 style="margin-top:18px">Peer multiples by category (median market cap / TVL)</h3>
   <table>
-    <thead><tr><th>Category</th><th class="num">Tokenised peers</th><th class="num">Median multiple</th></tr></thead>
-    <tbody>${R.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${c.peers}</td><td class="num">${mult(c.multiple)}</td></tr>`).join('')}</tbody>
+    <thead><tr><th>Category</th><th>Multiple, relative to the richest category</th><th class="num">Tokenised peers</th><th class="num">Median multiple</th></tr></thead>
+    <tbody>${R.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="catcell"><span class="catbar"><i style="width:${Math.max(2, Math.round((100 * c.multiple) / maxCatMult))}%"></i></span></td><td class="num">${c.peers}</td><td class="num">${mult(c.multiple)}</td></tr>`).join('')}</tbody>
   </table>`;
 
 $('provenance').textContent = `Data: ${R.source}. The board, the farm plans and this page were generated by the entry program from that one sealed snapshot; nothing was fetched when you opened it.`;

@@ -121,6 +121,18 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+/** One tokenised peer of a category, as the detail view's evidence table shows it. */
+export interface PeerEntry {
+  name: string;
+  tvl_usd: number;
+  mcap_usd: number;
+  /** The winsorised market-cap-to-TVL ratio, exactly the figure the model's median is taken over. */
+  multiple: number;
+}
+
+/** How many of a category's peers (its largest by market cap) each ranked row carries as evidence. */
+export const PEER_LIST_CAP = 12;
+
 /** The dashboard's view of one ranked row: everything the detail view needs, farm plan included. */
 export interface RadarRow {
   rank: number;
@@ -138,6 +150,12 @@ export interface RadarRow {
   peer_multiple: number;
   peer_count: number;
   peer_scope: string;
+  /** This row's own category's tokenised peers, largest market cap first, capped at PEER_LIST_CAP. */
+  peers: PeerEntry[];
+  /** Tokenised peers in this row's own category, before the cap: the size of the evidence list. */
+  category_peers: number;
+  /** The median multiple of this row's own category, or null when the category has no tokenised peer. */
+  category_median: number | null;
   growth_factor: number;
   maturity_factor: number;
   breadth_factor: number;
@@ -173,6 +191,10 @@ export interface RadarData {
   model_version: string;
   global_multiple: number;
   categories: CategoryMultiple[];
+  /** Board-level signals for the dashboard's header band, all sums over the ranked board itself. */
+  watchlist_tvl_usd: number;
+  implied_total_usd: number;
+  strong_movers: number;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -214,6 +236,12 @@ export interface PeerTable {
   global: number;
   globalPeers: number;
   byCategory: Map<string, { multiple: number; peers: number }>;
+  /** Every category's median over its winsorised ratios, however few peers it has (display evidence). */
+  medianByCategory: Map<string, number>;
+  /** Every category's tokenised peers, largest market cap first, capped at PEER_LIST_CAP entries. */
+  peersByCategory: Map<string, PeerEntry[]>;
+  /** Every category's full tokenised-peer count, before the cap. */
+  countByCategory: Map<string, number>;
 }
 
 /**
@@ -225,19 +253,30 @@ export function peerTable(snapshot: Snapshot, model: ModelConstants = MODEL): Pe
   const tokenised = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0);
   const global = clamp(median(tokenised.map(winsor)), model.mult_floor, model.mult_cap);
   const groups = new Map<string, number[]>();
+  const entries = new Map<string, PeerEntry[]>();
   for (const p of tokenised) {
     if (p.category === null) continue;
     const list = groups.get(p.category) ?? [];
     list.push(winsor(p));
     groups.set(p.category, list);
+    const named = entries.get(p.category) ?? [];
+    named.push({ name: p.name, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, multiple: round4(winsor(p)) });
+    entries.set(p.category, named);
   }
   const byCategory = new Map<string, { multiple: number; peers: number }>();
+  const medianByCategory = new Map<string, number>();
+  const peersByCategory = new Map<string, PeerEntry[]>();
+  const countByCategory = new Map<string, number>();
   for (const [category, ratios] of groups) {
+    medianByCategory.set(category, round4(clamp(median(ratios), model.mult_floor, model.mult_cap)));
     if (ratios.length >= model.min_peers) {
       byCategory.set(category, { multiple: clamp(median(ratios), model.mult_floor, model.mult_cap), peers: ratios.length });
     }
+    const named = (entries.get(category) ?? []).sort((a, b) => b.mcap_usd - a.mcap_usd || (a.name < b.name ? -1 : 1));
+    countByCategory.set(category, named.length);
+    peersByCategory.set(category, named.slice(0, PEER_LIST_CAP));
   }
-  return { global, globalPeers: tokenised.length, byCategory };
+  return { global, globalPeers: tokenised.length, byCategory, medianByCategory, peersByCategory, countByCategory };
 }
 
 /** The multiple one protocol is valued at, and the evidence behind it. */
@@ -506,6 +545,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model_version: MODEL_VERSION,
     global_multiple: round4(peers.global),
     categories,
+    watchlist_tvl_usd: board.filter((r) => r.watchlist).reduce((sum, r) => sum + r.tvl_usd, 0),
+    implied_total_usd: board.reduce((sum, r) => sum + r.implied_value_usd, 0),
+    strong_movers: board.filter((r) => r.change_7d !== null && r.change_7d >= 20).length,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: board.filter((r) => !r.watchlist).length,
@@ -526,6 +568,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       peer_multiple: r.model.peer_multiple,
       peer_count: r.model.peer_count,
       peer_scope: r.model.peer_scope,
+      peers: r.category === null ? [] : (peers.peersByCategory.get(r.category) ?? []),
+      category_peers: r.category === null ? 0 : (peers.countByCategory.get(r.category) ?? 0),
+      category_median: r.category === null ? null : (peers.medianByCategory.get(r.category) ?? null),
       growth_factor: r.model.growth_factor,
       maturity_factor: r.model.maturity_factor,
       breadth_factor: r.model.breadth_factor,
