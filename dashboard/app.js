@@ -1,0 +1,211 @@
+// Token Launch Radar — the page's behaviour. Reads window.RADAR (written beside this page by the
+// entry program from the same board it hands in as board.json) and renders the ranked board, a
+// detail view per protocol, the already-trading reference set, and the model stated in full.
+// No framework, no fetch, no network: everything on the page was computed before it was opened.
+'use strict';
+
+const R = window.RADAR;
+const $ = (id) => document.getElementById(id);
+
+const state = { key: 'rank', dir: 1, q: '', cat: '', chain: '', watch: false, selected: null };
+
+/** Escape a snapshot string for HTML text. */
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/** Whole dollars as $1.23B / $45.6M / $789K / $950. */
+function money(v) {
+  if (v === null || v === undefined) return '—';
+  const a = Math.abs(v);
+  if (a >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (a >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+  if (a >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v}`;
+}
+
+/** A signed percent, coloured by direction; an em dash when the snapshot reports none. */
+function pct(v) {
+  if (v === null || v === undefined) return '<span class="mut">—</span>';
+  const cls = v > 0 ? 'pos' : v < 0 ? 'neg' : 'mut';
+  return `<span class="${cls}">${v > 0 ? '+' : ''}${v.toFixed(1)}%</span>`;
+}
+
+const mult = (v) => `${v.toFixed(2)}x`;
+
+/** Age in days as a human span. */
+function ageText(days) {
+  if (days === null) return 'not recorded';
+  if (days < 60) return `${days} days`;
+  if (days < 730) return `${Math.round(days / 30.4)} months`;
+  return `${(days / 365.25).toFixed(1)} years`;
+}
+
+// ---------------------------------------------------------------- masthead + controls
+
+$('stats').innerHTML = [
+  ['Snapshot date', R.as_of],
+  ['Protocols ranked', R.board_size],
+  ['Watchlist covered', `${R.watchlist_size} / ${R.watchlist_size}`],
+  ['Early finds below floor', R.early_size],
+  ['Trading, set aside', R.live_size],
+].map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+
+const cats = [...new Set(R.rows.map((r) => r.category).filter(Boolean))].sort();
+$('cat').innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option>${esc(c)}</option>`).join('');
+const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
+$('chain').innerHTML = '<option value="">All chains</option>' + chains.map((c) => `<option>${esc(c)}</option>`).join('');
+
+$('q').addEventListener('input', (e) => { state.q = e.target.value.trim().toLowerCase(); render(); });
+$('cat').addEventListener('change', (e) => { state.cat = e.target.value; render(); });
+$('chain').addEventListener('change', (e) => { state.chain = e.target.value; render(); });
+$('watch').addEventListener('change', (e) => { state.watch = e.target.checked; render(); });
+
+document.querySelectorAll('#board th.sortable').forEach((th) => {
+  th.addEventListener('click', () => {
+    const key = th.dataset.key;
+    if (state.key === key) state.dir *= -1;
+    else { state.key = key; state.dir = key === 'name' || key === 'category' ? 1 : -1; }
+    render();
+  });
+});
+
+// ---------------------------------------------------------------- the board
+
+function visible() {
+  let rows = R.rows.filter((r) =>
+    (!state.q || r.name.toLowerCase().includes(state.q) || r.slug.includes(state.q)) &&
+    (!state.cat || r.category === state.cat) &&
+    (!state.chain || r.chains.includes(state.chain)) &&
+    (!state.watch || r.watchlist));
+  const k = state.key;
+  const dir = state.dir;
+  rows = [...rows].sort((a, b) => {
+    const x = a[k];
+    const y = b[k];
+    if (x === null || x === undefined) return 1;
+    if (y === null || y === undefined) return -1;
+    if (typeof x === 'string') return dir * x.localeCompare(y);
+    return dir * (x - y);
+  });
+  return rows;
+}
+
+function render() {
+  document.querySelectorAll('#board th.sortable').forEach((th) => {
+    const on = th.dataset.key === state.key;
+    th.innerHTML = esc(th.textContent.replace(/ [▲▼]$/, '')) + (on ? ` <span class="arrow">${state.dir === 1 ? '▲' : '▼'}</span>` : '');
+  });
+  const rows = visible();
+  $('shown').textContent = `${rows.length} of ${R.board_size} protocols shown`;
+  $('empty').hidden = rows.length > 0;
+  $('rows').innerHTML = rows.map((r) => `
+    <tr data-slug="${esc(r.slug)}" class="${state.selected === r.slug ? 'selected' : ''}">
+      <td class="num">${r.rank}</td>
+      <td class="name">${esc(r.name)}${r.watchlist ? '<span class="watchmark">WATCHLIST</span>' : ''}<span class="slug">${esc(r.slug)}</span></td>
+      <td>${esc(r.category ?? '—')}</td>
+      <td class="num">${money(r.tvl_usd)}</td>
+      <td class="num">${pct(r.change_7d)}</td>
+      <td class="num">${money(r.implied_value_usd)}</td>
+      <td class="num">${mult(r.implied_per_tvl)}</td>
+      <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</td>
+    </tr>`).join('');
+  document.querySelectorAll('#rows tr').forEach((tr) => {
+    tr.addEventListener('click', () => { state.selected = tr.dataset.slug; render(); showDetail(); });
+  });
+}
+
+// ---------------------------------------------------------------- detail view
+
+function factor(label, value, widthPct, why) {
+  return `<div class="factor"><span>${esc(label)}</span><span class="bar"><i style="width:${Math.max(2, Math.min(100, widthPct))}%"></i></span><span class="val">${esc(value)}</span><span class="why">${esc(why)}</span></div>`;
+}
+
+function showDetail() {
+  const r = R.rows.find((x) => x.slug === state.selected);
+  const box = $('detail');
+  if (!r) { box.hidden = true; return; }
+  const peers = r.peer_count > 0 ? `${r.peer_count} tokenised peers` : 'the global peer set';
+  box.innerHTML = `
+    <div class="head">
+      <h2>${esc(r.name)} <span class="rank">#${r.rank} of ${R.board_size}</span></h2>
+      <button class="close" id="close">Close</button>
+    </div>
+    <dl class="facts">
+      <div><dt>Implied value</dt><dd>${money(r.implied_value_usd)}</dd></div>
+      <div><dt>TVL (snapshot)</dt><dd>${money(r.tvl_usd)}</dd></div>
+      <div><dt>Implied / TVL</dt><dd>${mult(r.implied_per_tvl)}</dd></div>
+      <div><dt>7d TVL change</dt><dd>${r.change_7d === null ? 'not reported' : `${r.change_7d.toFixed(1)}%`}</dd></div>
+      <div><dt>Category</dt><dd style="font-family:var(--sans);font-size:14px">${esc(r.category ?? 'none recorded')}</dd></div>
+      <div><dt>Running, no token</dt><dd>${ageText(r.age_days)}</dd></div>
+      <div><dt>First tracked</dt><dd>${esc(r.listed_at ?? 'not recorded')}</dd></div>
+      <div><dt>Watchlist</dt><dd>${r.watchlist ? 'yes — above the $50M floor' : 'no — early find below the floor'}</dd></div>
+    </dl>
+    <div class="factors">
+      <h3>How the model got this value</h3>
+      ${factor('Peer multiple', mult(r.peer_multiple), r.peer_multiple * 40, `Median market-cap-to-TVL of ${peers} in ${r.peer_scope}; the base value is TVL x this multiple.`)}
+      ${factor('Growth factor', mult(r.growth_factor), (r.growth_factor - 0.6) * 100, `Seven-day TVL change of ${r.change_7d === null ? '0% (unreported counts as flat)' : `${r.change_7d.toFixed(1)}%`}, clamped to [-50%, +100%] and weighted at 0.6.`)}
+      ${factor('Maturity factor', mult(r.maturity_factor), (r.maturity_factor - 0.7) * 160, r.age_days === null ? 'First-tracked date not recorded, so this factor is neutral at 1.00x.' : `${ageText(r.age_days)} running with no token, on a scale that tops out at 4 years.`)}
+      ${factor('Breadth factor', mult(r.breadth_factor), (r.breadth_factor - 0.98) * 500, `Live on ${r.chains.length} chain${r.chains.length === 1 ? '' : 's'}: ${esc(r.chains.join(', ') || 'none recorded')}. Each extra chain past the first adds 3%, up to five.`)}
+      <p class="note">Implied value = TVL x peer multiple x growth factor x maturity factor x breadth factor, rounded to whole dollars. Every input is a field of the sealed snapshot; no protocol is named anywhere in the model.</p>
+    </div>
+    <div class="plan">
+      <h3>Farm plan for ${esc(r.name)}</h3>
+      <ol>${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
+    </div>`;
+  box.hidden = false;
+  $('close').addEventListener('click', () => { state.selected = null; box.hidden = true; render(); });
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// ---------------------------------------------------------------- live reference
+
+$('liverows').innerHTML = R.live.map((r) => `
+  <tr>
+    <td class="name">${esc(r.name)}<span class="slug">${esc(r.slug)}</span></td>
+    <td>${esc(r.symbol ?? '—')}</td>
+    <td>${esc(r.category ?? '—')}</td>
+    <td class="num">${money(r.tvl_usd)}</td>
+    <td class="num">${money(r.mcap_usd)}</td>
+    <td class="num">${mult(r.mcap_per_tvl)}</td>
+    <td class="num">${pct(r.change_7d)}</td>
+  </tr>`).join('');
+
+// ---------------------------------------------------------------- methodology
+
+const M = R.model;
+$('method').innerHTML = `
+  <h2>Methodology — model ${esc(R.model_version)}</h2>
+  <p>The starter model for this bounty values every protocol at one flat multiple of its TVL. This radar
+  instead asks what the market itself pays for a dollar of TVL in the same line of business, using only
+  figures inside the sealed snapshot:</p>
+  <p class="formula">implied = TVL x peer multiple x growth factor x maturity factor x breadth factor</p>
+  <ul>
+    <li><strong>Peer multiple.</strong> For every protocol in the snapshot that already records a token, take
+    market cap / TVL, winsorised into [${M.peer_floor}, ${M.peer_cap}] so one mania or one dead token cannot bend a
+    category. A protocol is valued at the <strong>median multiple of its own category</strong> when that category has at
+    least ${M.min_peers} tokenised peers; otherwise at the global median, <strong>${mult(R.global_multiple)}</strong>. The chosen
+    multiple is clamped into [${M.mult_floor}, ${M.mult_cap}].</li>
+    <li><strong>Growth factor.</strong> 1 + ${M.growth_weight} x (7-day TVL change clamped to [${M.growth_min}%, +${M.growth_max}%]) / 100.
+    An unreported change counts as flat.</li>
+    <li><strong>Maturity factor.</strong> ${M.maturity_base} + ${M.maturity_span} x min(days tracked, ${M.maturity_days}) / ${M.maturity_days}: a protocol that has run
+    longer with no token is the more credible launch candidate. When the first-tracked date is not recorded
+    the factor is exactly 1.00 — neutral, never a guessed age.</li>
+    <li><strong>Breadth factor.</strong> 1 + ${M.breadth_step} per chain past the first, up to ${M.breadth_max_extra} extra chains: more deployed
+    surface for a launch to land on.</li>
+  </ul>
+  <p><strong>Who is ranked.</strong> Every one of the ${R.watchlist_size} watchlist protocols (pre-token, at or above the
+  $${(R.floor_usd / 1e6).toFixed(0)}M floor), plus the ${R.early_size} highest-TVL pre-token protocols below the floor that pass the
+  watchlist's own product test: not a versioned pool, not a wrapped, staked or bridged product of a token
+  that already trades, not an exchange's own listing. Protocols whose token already trades are never ranked;
+  the top ${R.live_size} of them sit in the reference table above at the market's own values. The same function scores
+  every row — no protocol is named in the model, and the board's order is the model's order.</p>
+  <h3 style="margin-top:18px">Peer multiples by category (median market cap / TVL)</h3>
+  <table>
+    <thead><tr><th>Category</th><th class="num">Tokenised peers</th><th class="num">Median multiple</th></tr></thead>
+    <tbody>${R.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="num">${c.peers}</td><td class="num">${mult(c.multiple)}</td></tr>`).join('')}</tbody>
+  </table>`;
+
+$('provenance').textContent = `Data: ${R.source}. The board, the farm plans and this page were generated by the entry program from that one sealed snapshot; nothing was fetched when you opened it.`;
+
+render();

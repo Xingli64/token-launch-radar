@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by peer-multiple implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="brand">
+    <span class="blip" aria-hidden="true"></span>
+    <div>
+      <h1>Token Launch Radar</h1>
+      <p class="tagline">Pre-token protocols ranked by an implied token value derived from the market's own peer multiples.</p>
+    </div>
+  </div>
+  <dl class="stats" id="stats"></dl>
+</header>
+
+<nav class="controls" aria-label="Board controls">
+  <label class="ctl grow">Search
+    <input id="q" type="search" placeholder="Protocol name or slug" autocomplete="off">
+  </label>
+  <label class="ctl">Category
+    <select id="cat"><option value="">All categories</option></select>
+  </label>
+  <label class="ctl">Chain
+    <select id="chain"><option value="">All chains</option></select>
+  </label>
+  <label class="ctl check">
+    <input id="watch" type="checkbox"> Watchlist only
+  </label>
+  <span class="shown" id="shown"></span>
+</nav>
+
+<main>
+  <section aria-label="Ranked board">
+    <table id="board">
+      <thead>
+        <tr>
+          <th data-key="rank" class="num sortable">Rank</th>
+          <th data-key="name" class="sortable">Protocol</th>
+          <th data-key="category" class="sortable">Category</th>
+          <th data-key="tvl_usd" class="num sortable">TVL</th>
+          <th data-key="change_7d" class="num sortable">7d change</th>
+          <th data-key="implied_value_usd" class="num sortable">Implied value</th>
+          <th data-key="implied_per_tvl" class="num sortable">Implied / TVL</th>
+          <th>Chains</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="empty" id="empty" hidden>No protocol matches the current filters.</p>
+  </section>
+
+  <section id="detail" aria-label="Protocol detail" hidden></section>
+
+  <section aria-label="Already trading" class="live">
+    <h2>Already trading — market reference, not ranked</h2>
+    <p class="note">These protocols record a token in the snapshot, so the board does not rank them: it shows the
+    market's own market cap instead of a model's claim. Their median market-cap-to-TVL ratios are the peer
+    evidence the ranked board's implied values are built from.</p>
+    <table id="livetable">
+      <thead>
+        <tr><th>Protocol</th><th>Symbol</th><th>Category</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Mcap / TVL</th><th class="num">7d change</th></tr>
+      </thead>
+      <tbody id="liverows"></tbody>
+    </table>
+  </section>
+
+  <section aria-label="Methodology" class="method" id="method"></section>
+</main>
+
+<footer>
+  <p id="provenance"></p>
+  <p>An implied value is this radar's own claim about what a launch could be worth if the protocol's record
+  stayed as the snapshot froze it. It is not a prediction that a token will be issued, or when.</p>
+</footer>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
