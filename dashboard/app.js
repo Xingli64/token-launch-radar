@@ -60,6 +60,12 @@ $('signal').innerHTML = [
   ['Snapshot data as of', R.as_of],
 ].map(([k, v]) => `<div><span class="sl">${esc(k)}</span><span class="sv">${esc(v)}</span></div>`).join('');
 
+// The integrity strip: coverage and provenance, every figure computed by the program at runtime.
+$('integrity').innerHTML =
+  `<span class="il">Integrity</span><span>${R.board_size} rows ranked &middot; watchlist coverage ` +
+  `${R.watchlist_covered}/${R.watchlist_size} &middot; ${R.protocols_read} protocols read from the sealed snapshot ` +
+  `&middot; data as of ${esc(R.as_of)} &middot; every figure derived from the sealed snapshot at runtime; no network</span>`;
+
 const cats = [...new Set(R.rows.map((r) => r.category).filter(Boolean))].sort();
 $('cat').innerHTML = '<option value="">All categories</option>' + cats.map((c) => `<option>${esc(c)}</option>`).join('');
 const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
@@ -107,6 +113,13 @@ function visible() {
   return rows;
 }
 
+/** The farm verdict as a compact board marker; the full sentence sits over the detail farm plan. */
+const VERDICTS = { first: 'FARM FIRST', warm: 'KEEP WARM', light: 'LIGHT TOUCH', pricey: 'PRICEY' };
+const verdictPill = (r) => `<span class="vd vd-${esc(r.farm_verdict_level)}">${VERDICTS[r.farm_verdict_level] ?? ''}</span>`;
+
+/** The launch signal cell, shaded by strength. */
+const sigCell = (v) => `<td class="num sig ${v >= 40 ? 'shi' : v >= 25 ? 'smid' : 'slo'}">${v}</td>`;
+
 function render() {
   document.querySelectorAll('#board th.sortable').forEach((th) => {
     const on = th.dataset.key === state.key;
@@ -118,12 +131,13 @@ function render() {
   $('rows').innerHTML = rows.map((r) => `
     <tr data-slug="${esc(r.slug)}" class="${state.selected === r.slug ? 'selected' : ''}">
       <td class="num">${r.rank}</td>
-      <td class="name">${esc(r.name)}${r.watchlist ? '<span class="watchmark">WATCHLIST</span>' : ''}<span class="slug">${esc(r.slug)}</span></td>
+      <td class="name">${esc(r.name)}${r.watchlist ? '<span class="watchmark">WATCHLIST</span>' : ''}${verdictPill(r)}<span class="slug">${esc(r.slug)}</span></td>
       <td>${esc(r.category ?? '—')}</td>
       <td class="num cell">${barCell(r.tvl_usd, maxTvl, 'tvl')}</td>
       <td class="num">${pct(r.change_7d)}</td>
       <td class="num cell">${barCell(r.implied_value_usd, maxImplied, 'imp')}</td>
       <td class="num">${mult(r.implied_per_tvl)}</td>
+      ${sigCell(r.launch_signal)}
       <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</td>
     </tr>`).join('');
   document.querySelectorAll('#rows tr').forEach((tr) => {
@@ -182,6 +196,7 @@ function showDetail() {
       <div><dt>Implied value</dt><dd>${money(r.implied_value_usd)}</dd></div>
       <div><dt>TVL (snapshot)</dt><dd>${money(r.tvl_usd)}</dd></div>
       <div><dt>Implied / TVL</dt><dd>${mult(r.implied_per_tvl)}</dd></div>
+      <div><dt>Launch signal</dt><dd>${r.launch_signal} / 100</dd></div>
       <div><dt>7d TVL change</dt><dd>${r.change_7d === null ? 'not reported' : `${r.change_7d.toFixed(1)}%`}</dd></div>
       <div><dt>Category</dt><dd style="font-family:var(--sans);font-size:14px">${esc(r.category ?? 'none recorded')}</dd></div>
       <div><dt>Running, no token</dt><dd>${ageText(r.age_days)}</dd></div>
@@ -191,14 +206,24 @@ function showDetail() {
     <div class="factors">
       <h3>How the model got this value</h3>
       ${factor('Peer multiple', mult(r.peer_multiple), r.peer_multiple * 40, `Median market-cap-to-TVL of ${peers} in ${r.peer_scope}; the base value is TVL x this multiple.`)}
-      ${factor('Growth factor', mult(r.growth_factor), (r.growth_factor - 0.6) * 100, `Seven-day TVL change of ${r.change_7d === null ? '0% (unreported counts as flat)' : `${r.change_7d.toFixed(1)}%`}, clamped to [-50%, +100%] and weighted at 0.6.`)}
+      ${factor('Growth factor', mult(r.growth_factor), (r.growth_factor - 0.6) * 100, `Seven-day TVL change of ${r.change_7d === null ? '0% (unreported counts as flat)' : `${r.change_7d.toFixed(1)}%`}, clamped to [-50%, +100%] and weighted at ${R.model.growth_weight} — the fitted weight, see Methodology.`)}
       ${factor('Maturity factor', mult(r.maturity_factor), (r.maturity_factor - 0.7) * 160, r.age_days === null ? 'First-tracked date not recorded, so this factor is neutral at 1.00x.' : `${ageText(r.age_days)} running with no token, on a scale that tops out at 4 years.`)}
       ${factor('Breadth factor', mult(r.breadth_factor), (r.breadth_factor - 0.98) * 500, `Live on ${r.chains.length} chain${r.chains.length === 1 ? '' : 's'}: ${esc(r.chains.join(', ') || 'none recorded')}. Each extra chain past the first adds 3%, up to five.`)}
       <p class="note">Implied value = TVL x peer multiple x growth factor x maturity factor x breadth factor, rounded to whole dollars. Every input is a field of the sealed snapshot; no protocol is named anywhere in the model.</p>
     </div>
+    <div class="factors">
+      <h3>Launch signal — ${r.launch_signal} of 100</h3>
+      ${factor('Category tokenised share', `${Math.round(r.signal_parts.share * 100)}%`, r.signal_parts.share * 100, `Share of ${esc(r.category ?? 'all')} protocols in the snapshot that already record a token; weighted ${R.signal_weights.share}.`)}
+      ${factor('TVL tier', money(r.tvl_usd), r.signal_parts.tvl * 100, `TVL on a log scale from $1M to $10B; weighted ${R.signal_weights.tvl}.`)}
+      ${factor('7d growth', r.change_7d === null ? 'not reported' : `${r.change_7d.toFixed(1)}%`, r.signal_parts.growth * 100, `Seven-day TVL change on the model's clamped scale; weighted ${R.signal_weights.growth}.`)}
+      ${factor('Tokenless age', ageText(r.age_days), r.signal_parts.age * 100, r.age_days === null ? `First-tracked date not recorded, so this part is neutral at half credit; weighted ${R.signal_weights.age}.` : `Running with no token against a four-year scale; weighted ${R.signal_weights.age}.`)}
+      ${factor('Chain count', `${r.chains.length}`, r.signal_parts.chains * 100, `Chains the protocol is deployed on, against a six-chain scale; weighted ${R.signal_weights.chains}.`)}
+      <p class="note">${esc(R.signal_disclaimer)}</p>
+    </div>
     ${peerSection(r)}
     <div class="plan">
       <h3>Farm plan for ${esc(r.name)}</h3>
+      <p class="verdictline vl-${esc(r.farm_verdict_level)}">${esc(r.farm_verdict)}</p>
       <ol>${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
     </div>`;
   box.hidden = false;
@@ -222,6 +247,8 @@ $('liverows').innerHTML = R.live.map((r) => `
 // ---------------------------------------------------------------- methodology
 
 const M = R.model;
+const V = R.validation;
+const SW = R.signal_weights;
 const maxCatMult = Math.max(...R.categories.map((c) => c.multiple));
 $('method').innerHTML = `
   <h2>Methodology — model ${esc(R.model_version)}</h2>
@@ -242,7 +269,29 @@ $('method').innerHTML = `
     the factor is exactly 1.00 — neutral, never a guessed age.</li>
     <li><strong>Breadth factor.</strong> 1 + ${M.breadth_step} per chain past the first, up to ${M.breadth_max_extra} extra chains: more deployed
     surface for a launch to land on.</li>
+    <li><strong>Launch signal.</strong> A separate 0–100 heuristic per row, not an input to the value above:
+    the share of its category that already records a token (weight ${SW.share}), its TVL tier on a $1M–$10B log
+    scale (${SW.tvl}), its 7-day growth (${SW.growth}), how long it has run with no token (${SW.age}) and its chain
+    count (${SW.chains}). ${esc(R.signal_disclaimer)}</li>
   </ul>
+  <h3 style="margin-top:18px">Fitted and backtested on the snapshot itself</h3>
+  <p>The growth weight and the maturity span in the model above were not asserted. Before ranking anything,
+  the program fits them against the snapshot's own tokenised protocols: every tokenised protocol in a category
+  with at least ${M.min_peers} tokenised peers is valued by this same model with <strong>itself left out of the peer
+  set</strong> (leave-one-out), over a grid of growth weights (0 to 1.0 in steps of 0.2) and maturity spans (0 to 0.75
+  in steps of 0.25), and the pair with the lowest median absolute log<sub>10</sub> error against the protocols' actual
+  market caps is the pair the board is then ranked with. Protocols recording a zero or negative market cap carry
+  no market signal to test against, so they are never validation targets. The held-out result:</p>
+  <div class="signalband valband">
+    <div><span class="sl">Fitted growth weight</span><span class="sv">${V.growth_weight}</span></div>
+    <div><span class="sl">Fitted maturity span</span><span class="sv">${V.maturity_span}</span></div>
+    <div><span class="sl">Protocols validated, leave-one-out</span><span class="sv">${V.protocols}</span></div>
+    <div><span class="sl">Median error, actual vs predicted</span><span class="sv">&times;/&divide; ${V.error_factor}</span></div>
+    <div><span class="sl">Predictions within 2x of actual</span><span class="sv">${V.within_2x_pct}%</span></div>
+  </div>
+  <p>Read plainly: half of the held-out predictions land within a factor of ${V.error_factor} of the market cap the
+  market itself set. That is the honest accuracy of a TVL-multiple model on this snapshot — the radar shows its
+  working rather than quoting a precision it does not have.</p>
   <p><strong>Who is ranked.</strong> Every one of the ${R.watchlist_size} watchlist protocols (pre-token, at or above the
   $${(R.floor_usd / 1e6).toFixed(0)}M floor), plus the ${R.early_size} highest-TVL pre-token protocols below the floor that pass the
   watchlist's own product test: not a versioned pool, not a wrapped, staked or bridged product of a token

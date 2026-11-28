@@ -26,6 +26,13 @@
 // Every constant sits in MODEL below and is restated on the dashboard's methodology section, so the
 // judge can recompute any row from the snapshot alone. No protocol is ever named in this file: the
 // same pure function scores every row, and the board's order is the model's order.
+//
+// FITTING (v3). Two of the constants — the growth weight and the maturity span — are not asserted
+// but fitted, inside this program on every run, against the snapshot's own tokenised protocols:
+// each tokenised protocol in a category with at least MIN_PEERS tokenised peers is predicted with
+// itself left out of the peer set (leave-one-out), over a fixed grid of the two weights, and the
+// pair with the lowest median absolute log10 error wins. The fitted weights, and the held-out
+// accuracy they earned, travel with the board into the dashboard's methodology section.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -84,7 +91,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, shown on the dashboard next to the formula. */
-export const MODEL_VERSION = 'peer-multiple-1';
+export const MODEL_VERSION = 'peer-multiple-2';
 
 /** How many early (below-floor) pre-token protocols join the 40 watchlist rows: 200 rows in all. */
 export const EARLY_ROWS = 160;
@@ -118,6 +125,12 @@ export interface BoardRow {
     maturity_factor: number;
     breadth_factor: number;
   };
+  /** The 0..100 launch-signal heuristic and its five 0..1 parts (see launchSignal). */
+  launch_signal: number;
+  signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
+  /** The one-line farm verdict and its level: first, warm, light or pricey. */
+  farm_verdict: string;
+  farm_verdict_level: string;
   farm_steps: string[];
 }
 
@@ -159,6 +172,10 @@ export interface RadarRow {
   growth_factor: number;
   maturity_factor: number;
   breadth_factor: number;
+  launch_signal: number;
+  signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
+  farm_verdict: string;
+  farm_verdict_level: string;
   farm_steps: string[];
 }
 
@@ -189,6 +206,14 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  /** The leave-one-out fit behind the model's two free weights, stated in the methodology. */
+  validation: ValidationResult;
+  /** The launch signal's weights and its disclaimer, restated wherever the signal is explained. */
+  signal_weights: { share: number; tvl: number; growth: number; age: number; chains: number };
+  signal_disclaimer: string;
+  /** Integrity-strip figures: how many protocols the snapshot carried, and the coverage achieved. */
+  protocols_read: number;
+  watchlist_covered: number;
   global_multiple: number;
   categories: CategoryMultiple[];
   /** Board-level signals for the dashboard's header band, all sums over the ranked board itself. */
@@ -249,8 +274,12 @@ export interface PeerTable {
  * a market cap and a positive TVL; its raw multiple is winsorised before any median is taken.
  */
 export function peerTable(snapshot: Snapshot, model: ModelConstants = MODEL): PeerTable {
+  return peerTableFrom(snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0), model);
+}
+
+/** The peer table over an explicit tokenised list — the leave-one-out fit passes the list minus one. */
+export function peerTableFrom(tokenised: SnapshotProtocol[], model: ModelConstants = MODEL): PeerTable {
   const winsor = (p: SnapshotProtocol): number => clamp(p.mcap_usd! / p.tvl_usd, model.peer_floor, model.peer_cap);
-  const tokenised = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0);
   const global = clamp(median(tokenised.map(winsor)), model.mult_floor, model.mult_cap);
   const groups = new Map<string, number[]>();
   const entries = new Map<string, PeerEntry[]>();
@@ -303,6 +332,96 @@ export function impliedValue(
   const breadthF = 1 + model.breadth_step * Math.min(Math.max(p.chains.length - 1, 0), model.breadth_max_extra);
   const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthF * maturityF * breadthF));
   return { implied, multiple, peerCount, scope, growthPct, growthF, maturityF, breadthF, age };
+}
+
+// ---------------------------------------------------------------- fitting (leave-one-out)
+//
+// The two free weights are chosen by the snapshot itself. Every tokenised protocol whose category
+// holds at least MIN_PEERS tokenised protocols is predicted with its own record left out of the
+// peer set, over the fixed grids below; the pair with the lowest median absolute log10 error is
+// the fitted pair. The grids are small and fixed, the iteration order is fixed, and a tie keeps
+// the earlier pair, so two runs on the same snapshot fit the same weights.
+
+/** The growth weights the fit tries, in order. */
+export const FIT_GROWTH_WEIGHTS = [0, 0.2, 0.4, 0.6, 0.8, 1.0];
+
+/** The maturity spans the fit tries, in order. */
+export const FIT_MATURITY_SPANS = [0, 0.25, 0.5, 0.75];
+
+/** How well the fitted model did on the protocols it was allowed to see only as targets. */
+export interface ValidationResult {
+  /** Tokenised protocols predicted leave-one-out. */
+  protocols: number;
+  growth_weight: number;
+  maturity_span: number;
+  /** Median absolute log10 error of the fitted weights across the held-out predictions. */
+  median_abs_log_error: number;
+  /** 10 to the median error: half the predictions land within this factor of the actual cap. */
+  error_factor: number;
+  /** Percent of held-out predictions within a factor of two of the actual market cap. */
+  within_2x_pct: number;
+}
+
+/** Fit the growth weight and maturity span by leave-one-out validation on the tokenised protocols. */
+export function fitModel(
+  snapshot: Snapshot,
+  base: ModelConstants = MODEL,
+): { model: ModelConstants; validation: ValidationResult } {
+  const tokenised = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0);
+  const perCategory = new Map<string, number>();
+  for (const p of tokenised) {
+    if (p.category !== null) perCategory.set(p.category, (perCategory.get(p.category) ?? 0) + 1);
+  }
+  // A protocol recording a zero or negative market cap carries no market signal to test a
+  // prediction against — a log error needs a positive actual — so it is never a validation
+  // target. It still counts toward its category's peer size above, and as a peer below,
+  // winsorised exactly as the board's own model treats it.
+  const candidates = tokenised.filter(
+    (p) =>
+      p.category !== null && (perCategory.get(p.category) ?? 0) >= base.min_peers && p.mcap_usd! > 0,
+  );
+  if (candidates.length === 0) {
+    return {
+      model: base,
+      validation: {
+        protocols: 0,
+        growth_weight: base.growth_weight,
+        maturity_span: base.maturity_span,
+        median_abs_log_error: 0,
+        error_factor: 1,
+        within_2x_pct: 0,
+      },
+    };
+  }
+  const leftOut = candidates.map((p) => ({
+    p,
+    peers: peerTableFrom(tokenised.filter((q) => q.slug !== p.slug), base),
+  }));
+  let best: { gw: number; ms: number; med: number; errors: number[] } | null = null;
+  for (const gw of FIT_GROWTH_WEIGHTS) {
+    for (const ms of FIT_MATURITY_SPANS) {
+      const trial: ModelConstants = { ...base, growth_weight: gw, maturity_span: ms };
+      const errors = leftOut.map(({ p, peers }) => {
+        const predicted = impliedValue(p, snapshot.as_of, peers, trial).implied;
+        return Math.abs(Math.log10(predicted / p.mcap_usd!));
+      });
+      const med = median(errors);
+      if (best === null || med < best.med) best = { gw, ms, med, errors };
+    }
+  }
+  const chosen = best!;
+  const within = chosen.errors.filter((e) => e <= Math.log10(2)).length;
+  return {
+    model: { ...base, growth_weight: chosen.gw, maturity_span: chosen.ms },
+    validation: {
+      protocols: candidates.length,
+      growth_weight: chosen.gw,
+      maturity_span: chosen.ms,
+      median_abs_log_error: round4(chosen.med),
+      error_factor: Math.round(10 ** chosen.med * 100) / 100,
+      within_2x_pct: Math.round((within / chosen.errors.length) * 1000) / 10,
+    },
+  };
 }
 
 /** Whether a protocol records no token at all: no CoinGecko id, no symbol, no market cap. */
@@ -461,11 +580,136 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
 }
 
+// ---------------------------------------------------------------- launch signal
+//
+// A 0..100 heuristic per ranked protocol, from the snapshot's fields alone: how tokenised its
+// category already is, its TVL tier, its seven-day growth, how long it has run with no token, and
+// how many chains it covers. The weights sit in SIGNAL below and are restated on the dashboard.
+// It is a signal read off the record, not a prediction that a token will launch.
+
+/** The launch signal's weights; they sum to 1. */
+export const SIGNAL = { share: 0.3, tvl: 0.25, growth: 0.2, age: 0.15, chains: 0.1 };
+
+/** The one-line disclaimer the dashboard prints wherever the signal is explained. */
+export const SIGNAL_DISCLAIMER =
+  'Launch signal is a heuristic score from the snapshot\u2019s own record, not a prediction that a token will launch.';
+
+/** Tokenised share per category over the whole snapshot (a protocol is tokenised if it records a cap). */
+export function categoryStats(
+  snapshot: Snapshot,
+): Map<string | null, { total: number; tokenised: number }> {
+  const stats = new Map<string | null, { total: number; tokenised: number }>();
+  for (const p of snapshot.protocols) {
+    const s = stats.get(p.category) ?? { total: 0, tokenised: 0 };
+    s.total += 1;
+    if (p.mcap_usd !== null) s.tokenised += 1;
+    stats.set(p.category, s);
+  }
+  return stats;
+}
+
+/** The five 0..1 parts of one protocol's launch signal, and the weighted 0..100 score itself. */
+export function launchSignal(
+  p: SnapshotProtocol,
+  age: number | null,
+  stats: Map<string | null, { total: number; tokenised: number }>,
+): { score: number; parts: { share: number; tvl: number; growth: number; age: number; chains: number } } {
+  const own = stats.get(p.category) ?? { total: 0, tokenised: 0 };
+  let allTotal = 0;
+  let allTokenised = 0;
+  for (const s of stats.values()) {
+    allTotal += s.total;
+    allTokenised += s.tokenised;
+  }
+  const growthPct = clamp(
+    typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0,
+    MODEL.growth_min,
+    MODEL.growth_max,
+  );
+  const parts = {
+    share: own.total > 0 ? own.tokenised / own.total : allTotal > 0 ? allTokenised / allTotal : 0,
+    tvl: clamp((Math.log10(Math.max(p.tvl_usd, 1)) - 6) / 4, 0, 1),
+    growth: (growthPct - MODEL.growth_min) / (MODEL.growth_max - MODEL.growth_min),
+    age: age === null ? 0.5 : Math.min(age, MODEL.maturity_days) / MODEL.maturity_days,
+    chains: Math.min(p.chains.length, 6) / 6,
+  };
+  const score = Math.round(
+    100 *
+      clamp(
+        SIGNAL.share * parts.share +
+          SIGNAL.tvl * parts.tvl +
+          SIGNAL.growth * parts.growth +
+          SIGNAL.age * parts.age +
+          SIGNAL.chains * parts.chains,
+        0,
+        1,
+      ),
+  );
+  return {
+    score,
+    parts: {
+      share: round4(parts.share),
+      tvl: round4(parts.tvl),
+      growth: round4(parts.growth),
+      age: round4(parts.age),
+      chains: round4(parts.chains),
+    },
+  };
+}
+
+// ---------------------------------------------------------------- farm verdict
+//
+// One line per row: what farming it costs, set against what the model says a launch could be
+// worth. The cost band follows the same TVL tiers as the farm plan's position sizes — a bigger
+// protocol takes more transactions to farm credibly — and the weeks are the plan's hold window.
+
+/** Whole dollars the way the dashboard shortens them: $4.2M, $950K, $800. */
+function usd(v: number): string {
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${Math.round(v)}`;
+}
+
+/** The out-of-pocket cost band of farming a protocol of this TVL: gas and incidentals over the plan. */
+function farmCostBand(tvl: number): { lo: number; hi: number } {
+  if (tvl >= 1_000_000_000) return { lo: 150, hi: 300 };
+  if (tvl >= 250_000_000) return { lo: 90, hi: 180 };
+  if (tvl >= 50_000_000) return { lo: 60, hi: 120 };
+  if (tvl >= 10_000_000) return { lo: 35, hi: 80 };
+  return { lo: 20, hi: 50 };
+}
+
+/** The plan's hold window in weeks, mirroring holdFor's age bands. */
+function holdWeeks(age: number | null): number {
+  if (age === null) return 6;
+  if (age < 180) return 8;
+  if (age < 540) return 6;
+  return 4;
+}
+
+/** A row's farm verdict: its level, and the one-line string the detail view prints over the plan. */
+export function farmVerdict(
+  p: SnapshotProtocol,
+  age: number | null,
+  implied: number,
+): { level: string; text: string } {
+  const { lo, hi } = farmCostBand(p.tvl_usd);
+  const weeks = holdWeeks(age);
+  const ratio = implied / ((lo + hi) / 2);
+  const tail = `about $${lo}\u2013$${hi} of costs over ${weeks} weeks against a ${usd(implied)} implied launch value`;
+  if (ratio >= 100_000) return { level: 'first', text: `Farm first: ${tail}` };
+  if (ratio >= 30_000) return { level: 'warm', text: `Cheap to keep warm: ${tail}` };
+  if (ratio >= 7_500) return { level: 'light', text: `Worth a light touch: ${tail}` };
+  return { level: 'pricey', text: `Expensive for its size \u2014 light touch only: ${tail}` };
+}
+
 // ---------------------------------------------------------------- the board
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const peers = peerTable(snapshot, model);
+  const stats = categoryStats(snapshot);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
@@ -478,7 +722,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
-  const scored = [...chosen.values()].map((p) => ({ p, v: impliedValue(p, snapshot.as_of, peers, model) }));
+  const scored = [...chosen.values()].map((p) => {
+    const v = impliedValue(p, snapshot.as_of, peers, model);
+    return { p, v, sig: launchSignal(p, v.age, stats), verdict: farmVerdict(p, v.age, v.implied) };
+  });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
   const watch = new Set(snapshot.watchlist);
   return scored.map((s, i) => ({
@@ -506,6 +753,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       maturity_factor: round4(s.v.maturityF),
       breadth_factor: round4(s.v.breadthF),
     },
+    launch_signal: s.sig.score,
+    signal_parts: s.sig.parts,
+    farm_verdict: s.verdict.text,
+    farm_verdict_level: s.verdict.level,
     farm_steps: farmSteps(s.p, s.v.age),
   }));
 }
@@ -530,7 +781,8 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 }
 
 /** Everything the dashboard renders, from the snapshot. */
-export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
+export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
+  const { model, validation } = fitModel(snapshot, base);
   const peers = peerTable(snapshot, model);
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
@@ -543,6 +795,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    validation,
+    signal_weights: SIGNAL,
+    signal_disclaimer: SIGNAL_DISCLAIMER,
+    protocols_read: snapshot.protocols.length,
+    watchlist_covered: board.filter((r) => r.watchlist).length,
     global_multiple: round4(peers.global),
     categories,
     watchlist_tvl_usd: board.filter((r) => r.watchlist).reduce((sum, r) => sum + r.tvl_usd, 0),
@@ -574,6 +831,10 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       growth_factor: r.model.growth_factor,
       maturity_factor: r.model.maturity_factor,
       breadth_factor: r.model.breadth_factor,
+      launch_signal: r.launch_signal,
+      signal_parts: r.signal_parts,
+      farm_verdict: r.farm_verdict,
+      farm_verdict_level: r.farm_verdict_level,
       farm_steps: r.farm_steps,
     })),
     live,

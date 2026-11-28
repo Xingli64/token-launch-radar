@@ -51,6 +51,12 @@ a { color: var(--signal); }
 .signalband div { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--signal); border-radius: 8px; padding: 10px 14px; }
 .signalband .sl { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--faint); }
 .signalband .sv { display: block; margin-top: 3px; font-family: var(--mono); font-size: 21px; color: var(--ink); }
+.valband { margin: 12px 0; }
+.valband div { border-left-color: var(--amber); }
+
+/* integrity strip */
+.integrity { display: flex; gap: 12px; align-items: baseline; margin: 12px 0 0; padding: 7px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; color: var(--dim); font-family: var(--mono); font-size: 12.5px; }
+.integrity .il { flex: none; color: var(--signal); font-size: 11px; text-transform: uppercase; letter-spacing: 0.12em; }
 
 /* controls */
 .controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; margin: 20px 0 14px; }
@@ -80,6 +86,15 @@ tbody tr:last-child td { border-bottom: none; }
 td.name { font-weight: 600; }
 td.name .slug { display: block; font-weight: 400; color: var(--faint); font-family: var(--mono); font-size: 12px; }
 .watchmark { color: var(--amber); font-size: 11px; border: 1px solid rgba(245, 185, 66, 0.45); border-radius: 4px; padding: 0 4px; margin-left: 7px; vertical-align: 2px; white-space: nowrap; }
+.vd { font-size: 10px; letter-spacing: 0.06em; border: 1px solid; border-radius: 4px; padding: 0 4px; margin-left: 7px; vertical-align: 2px; white-space: nowrap; }
+.vd-first { color: var(--signal); border-color: rgba(61, 220, 132, 0.5); }
+.vd-warm { color: #8fd0a8; border-color: rgba(143, 208, 168, 0.4); }
+.vd-light { color: var(--amber); border-color: rgba(245, 185, 66, 0.45); }
+.vd-pricey { color: var(--red); border-color: rgba(242, 109, 109, 0.45); }
+td.sig { font-weight: 600; }
+td.sig.shi { color: var(--signal); }
+td.sig.smid { color: var(--ink); }
+td.sig.slo { color: var(--faint); }
 .pos { color: var(--signal); }
 .neg { color: var(--red); }
 .mut { color: var(--faint); }
@@ -113,6 +128,10 @@ td.cell span { position: relative; }
 .factor .why { grid-column: 1 / -1; color: var(--faint); font-size: 12.5px; margin-top: -3px; }
 .plan ol { margin: 0; padding-left: 22px; }
 .plan li { margin: 7px 0; max-width: 880px; }
+.verdictline { max-width: 880px; margin: 0 0 12px; padding: 8px 12px; background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--signal); border-radius: 6px; font-size: 14px; }
+.verdictline.vl-warm { border-left-color: #8fd0a8; }
+.verdictline.vl-light { border-left-color: var(--amber); }
+.verdictline.vl-pricey { border-left-color: var(--red); }
 
 /* peer evidence table in the detail view */
 .peers { margin: 16px 0; }
