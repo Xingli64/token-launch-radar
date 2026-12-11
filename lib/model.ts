@@ -10,9 +10,10 @@
 //   peers      = the snapshot's tokenised protocols (mcap_usd recorded), ratio = mcap_usd / tvl_usd,
 //                each ratio winsorised into [PEER_FLOOR, PEER_CAP] so one mania or one corpse cannot
 //                bend a whole category.
-//   multiple   = the median peer ratio of the protocol's own category, when the category has at
-//                least MIN_PEERS tokenised peers; otherwise the median ratio of all tokenised
-//                protocols. The result is clamped into [MULT_FLOOR, MULT_CAP].
+//   multiple   = smooth empirical-Bayes shrinkage in log-space between the category median
+//                and the global median with weight w = n / (n + SHRINKAGE_K) when a category has at
+//                least MIN_PEERS tokenised peers; otherwise the global median (w = 0). The result
+//                is clamped into [MULT_FLOOR, MULT_CAP].
 //   base       = tvl_usd x multiple
 //   growth     = clamp(change_7d, GROWTH_MIN, GROWTH_MAX) percent (unreported counts as 0)
 //   growthF    = 1 + GROWTH_WEIGHT x growth / 100            -> [0.70, 1.60]
@@ -27,11 +28,11 @@
 // judge can recompute any row from the snapshot alone. No protocol is ever named in this file: the
 // same pure function scores every row, and the board's order is the model's order.
 //
-// FITTING (v3). Two of the constants — the growth weight and the maturity span — are not asserted
+// FITTING (v3-v5). Three weights — growth weight, maturity span and size exponent — are not asserted
 // but fitted, inside this program on every run, against the snapshot's own tokenised protocols:
-// each tokenised protocol in a category with at least MIN_PEERS tokenised peers is predicted with
-// itself left out of the peer set (leave-one-out), over a fixed grid of the two weights, and the
-// pair with the lowest median absolute log10 error wins. The fitted weights, and the held-out
+// each tokenised protocol in a category with at least VAL_MIN_PEERS tokenised peers is predicted with
+// itself left out of the peer set (leave-one-out), over a fixed grid of the weights, and the
+// triple with the lowest median absolute log10 error wins. The fitted weights, and the held-out
 // accuracy they earned, travel with the board into the dashboard's methodology section.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
@@ -62,6 +63,9 @@ export interface ModelConstants {
   peer_floor: number;
   peer_cap: number;
   min_peers: number;
+  shrinkage_k: number;
+  high_conf_peers: number;
+  val_min_peers: number;
   mult_floor: number;
   mult_cap: number;
   growth_min: number;
@@ -81,7 +85,10 @@ export interface ModelConstants {
 export const MODEL: ModelConstants = {
   peer_floor: 0.02,
   peer_cap: 20,
-  min_peers: 4,
+  min_peers: 2,
+  shrinkage_k: 4,
+  high_conf_peers: 8,
+  val_min_peers: 4,
   mult_floor: 0.05,
   mult_cap: 5,
   growth_min: -50,
@@ -98,13 +105,16 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, shown on the dashboard next to the formula. */
-export const MODEL_VERSION = 'peer-multiple-3 (size-aware, v4)';
+export const MODEL_VERSION = 'peer-multiple-4 (shrunk, v5)';
 
 /** How many early (below-floor) pre-token protocols join the 40 watchlist rows: 200 rows in all. */
 export const EARLY_ROWS = 160;
 
 /** How many already-trading protocols the dashboard's market-reference section carries. */
 export const LIVE_ROWS = 24;
+
+/** Confidence tier of the peer multiple: high (sufficient peers), shrunk, or global fallback. */
+export type PeerConfidence = 'high' | 'shrunk' | 'fallback';
 
 /** One row of board.json. */
 export interface BoardRow {
@@ -132,6 +142,8 @@ export interface BoardRow {
     peer_multiple: number;
     peer_count: number;
     peer_scope: string;
+    peer_confidence: PeerConfidence;
+    peer_weight: number;
     growth_pct: number;
     growth_factor: number;
     maturity_factor: number;
@@ -139,7 +151,7 @@ export interface BoardRow {
     size_factor: number;
     peer_ref_tvl_usd: number;
   };
-  /** The 0..100 launch-signal heuristic and its five 0..1 parts (see launchSignal). */
+  /** The 10..95 empirical-percentile launch-signal heuristic and its five 0..1 parts (see launchSignal). */
   launch_signal: number;
   signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
   /** The one-line farm verdict and its level: first, warm, light or pricey. */
@@ -180,6 +192,8 @@ export interface RadarRow {
   peer_multiple: number;
   peer_count: number;
   peer_scope: string;
+  peer_confidence: PeerConfidence;
+  peer_weight: number;
   /** This row's own category's tokenised peers, largest market cap first, capped at PEER_LIST_CAP. */
   peers: PeerEntry[];
   /** Tokenised peers in this row's own category, before the cap: the size of the evidence list. */
@@ -191,8 +205,17 @@ export interface RadarRow {
   breadth_factor: number;
   size_factor: number;
   peer_ref_tvl_usd: number;
-  /** Farm budget summary derived from the plan's own tiers. */
-  farm_budget: { capital: string; cost_lo: number; cost_hi: number; weeks: number; minutes_per_week: number };
+  /** Farm budget summary derived from the plan's own tiers, with capital tiers and opportunity cost. */
+  farm_budget: {
+    capital: string;
+    cost_lo: number;
+    cost_hi: number;
+    weeks: number;
+    minutes_per_week: number;
+    small_tier: string;
+    mid_tier: string;
+    opportunity_cost: string;
+  };
   launch_signal: number;
   signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
   farm_verdict: string;
@@ -218,6 +241,8 @@ export interface CategoryMultiple {
   category: string;
   peers: number;
   multiple: number;
+  raw_multiple: number;
+  weight: number;
 }
 
 /** Everything the dashboard renders. */
@@ -292,7 +317,10 @@ export interface PeerTable {
   globalRefTvl: number;
   globalQ1: number;
   globalQ3: number;
-  byCategory: Map<string, { multiple: number; peers: number; ref_tvl: number; q1: number; q3: number }>;
+  byCategory: Map<
+    string,
+    { multiple: number; raw_multiple: number; weight: number; peers: number; ref_tvl: number; q1: number; q3: number }
+  >;
   /** Every category's median over its winsorised ratios, however few peers it has (display evidence). */
   medianByCategory: Map<string, number>;
   /** Every category's tokenised peers, largest market cap first, capped at PEER_LIST_CAP entries. */
@@ -335,19 +363,33 @@ export function peerTableFrom(tokenised: SnapshotProtocol[], model: ModelConstan
     named.push({ name: p.name, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, multiple: round4(winsor(p)) });
     entries.set(p.category, named);
   }
-  const byCategory = new Map<string, { multiple: number; peers: number; ref_tvl: number; q1: number; q3: number }>();
+  const byCategory = new Map<
+    string,
+    { multiple: number; raw_multiple: number; weight: number; peers: number; ref_tvl: number; q1: number; q3: number }
+  >();
   const medianByCategory = new Map<string, number>();
   const peersByCategory = new Map<string, PeerEntry[]>();
   const countByCategory = new Map<string, number>();
   for (const [category, ratios] of groups) {
-    medianByCategory.set(category, round4(clamp(median(ratios), model.mult_floor, model.mult_cap)));
+    const rawMed = clamp(median(ratios), model.mult_floor, model.mult_cap);
+    medianByCategory.set(category, round4(rawMed));
     if (ratios.length >= model.min_peers) {
+      const n = ratios.length;
+      const w = n / (n + model.shrinkage_k);
+      const catQ1 = clamp(quantile(ratios, 0.25), model.mult_floor, model.mult_cap);
+      const catQ3 = clamp(quantile(ratios, 0.75), model.mult_floor, model.mult_cap);
+      const catRef = median(tvls.get(category) ?? [globalRefTvl]);
+      // Smooth empirical-Bayes shrinkage in log-space toward the global peer statistics.
+      const shrinkLog = (catVal: number, globVal: number): number =>
+        Math.exp(w * Math.log(catVal) + (1 - w) * Math.log(globVal));
       byCategory.set(category, {
-        multiple: clamp(median(ratios), model.mult_floor, model.mult_cap),
-        peers: ratios.length,
-        ref_tvl: median(tvls.get(category) ?? [globalRefTvl]),
-        q1: clamp(quantile(ratios, 0.25), model.mult_floor, model.mult_cap),
-        q3: clamp(quantile(ratios, 0.75), model.mult_floor, model.mult_cap),
+        multiple: clamp(shrinkLog(rawMed, global), model.mult_floor, model.mult_cap),
+        raw_multiple: rawMed,
+        weight: w,
+        peers: n,
+        ref_tvl: shrinkLog(catRef, globalRefTvl),
+        q1: clamp(shrinkLog(catQ1, globalQ1), model.mult_floor, model.mult_cap),
+        q3: clamp(shrinkLog(catQ3, globalQ3), model.mult_floor, model.mult_cap),
       });
     }
     const named = (entries.get(category) ?? []).sort((a, b) => b.mcap_usd - a.mcap_usd || (a.name < b.name ? -1 : 1));
@@ -361,19 +403,48 @@ export function peerTableFrom(tokenised: SnapshotProtocol[], model: ModelConstan
 export function multipleFor(
   p: SnapshotProtocol,
   peers: PeerTable,
-): { multiple: number; peerCount: number; scope: string; refTvl: number; q1: number; q3: number } {
+  model: ModelConstants = MODEL,
+): {
+  multiple: number;
+  peerCount: number;
+  scope: string;
+  refTvl: number;
+  q1: number;
+  q3: number;
+  confidence: PeerConfidence;
+  weight: number;
+} {
   if (p.category !== null) {
     const hit = peers.byCategory.get(p.category);
-    if (hit !== undefined)
-      return { multiple: hit.multiple, peerCount: hit.peers, scope: `category ${p.category}`, refTvl: hit.ref_tvl, q1: hit.q1, q3: hit.q3 };
+    if (hit !== undefined) {
+      const confidence: PeerConfidence = hit.peers >= model.high_conf_peers ? 'high' : 'shrunk';
+      const wPct = Math.round(hit.weight * 100);
+      const scope =
+        confidence === 'high'
+          ? `category ${p.category} (${hit.peers} peers, ${wPct}% category weight)`
+          : `category ${p.category} shrunk toward global (${hit.peers} peers, ${wPct}% category weight)`;
+      return {
+        multiple: hit.multiple,
+        peerCount: hit.peers,
+        scope,
+        refTvl: hit.ref_tvl,
+        q1: hit.q1,
+        q3: hit.q3,
+        confidence,
+        weight: hit.weight,
+      };
+    }
   }
+  const catN = p.category !== null ? (peers.countByCategory.get(p.category) ?? 0) : 0;
   return {
     multiple: peers.global,
     peerCount: peers.globalPeers,
-    scope: 'all categories (fallback: this category has too few tokenised peers of its own)',
+    scope: `global fallback (${catN} tokenised peer${catN === 1 ? '' : 's'} in category, below ${model.min_peers})`,
     refTvl: peers.globalRefTvl,
     q1: peers.globalQ1,
     q3: peers.globalQ3,
+    confidence: 'fallback',
+    weight: 0,
   };
 }
 
@@ -385,9 +456,10 @@ export function impliedValue(
   model: ModelConstants = MODEL,
 ): {
   implied: number; impliedLow: number; impliedHigh: number; multiple: number; peerCount: number; scope: string;
+  confidence: PeerConfidence; weight: number;
   growthPct: number; growthF: number; maturityF: number; breadthF: number; sizeF: number; refTvl: number; age: number | null;
 } {
-  const { multiple, peerCount, scope, refTvl, q1, q3 } = multipleFor(p, peers);
+  const { multiple, peerCount, scope, refTvl, q1, q3, confidence, weight } = multipleFor(p, peers, model);
   const age = ageDays(asOf, p.listed_at);
   const growthPct = clamp(typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0, model.growth_min, model.growth_max);
   const growthF = 1 + (growthPct / 100) * model.growth_weight;
@@ -401,7 +473,7 @@ export function impliedValue(
   const implied = Math.max(1, Math.round(base * multiple));
   const impliedLow = Math.max(1, Math.min(implied, Math.round(base * q1)));
   const impliedHigh = Math.max(implied, Math.round(base * q3));
-  return { implied, impliedLow, impliedHigh, multiple, peerCount, scope, growthPct, growthF, maturityF, breadthF, sizeF, refTvl, age };
+  return { implied, impliedLow, impliedHigh, multiple, peerCount, scope, confidence, weight, growthPct, growthF, maturityF, breadthF, sizeF, refTvl, age };
 }
 
 // ---------------------------------------------------------------- fitting (leave-one-out)
@@ -456,7 +528,7 @@ export function fitModel(
   // winsorised exactly as the board's own model treats it.
   const candidates = tokenised.filter(
     (p) =>
-      p.category !== null && (perCategory.get(p.category) ?? 0) >= base.min_peers && p.mcap_usd! > 0,
+      p.category !== null && (perCategory.get(p.category) ?? 0) >= base.val_min_peers && p.mcap_usd! > 0,
   );
   if (candidates.length === 0) {
     return {
@@ -644,14 +716,14 @@ function coreActions(p: SnapshotProtocol, chain: string, size: string): [string,
   }
   if (c.includes('curator')) {
     return [
-      `Deposit ${size} into ${n}'s largest curated vault on ${chain} and keep the vault shares in the farming wallet; note the vault's underlying markets so you can see what your deposit is lent against.`,
-      `Add a second, smaller deposit to a different ${n} vault two weeks later, so the wallet is active across two of its strategies rather than parked in one.`,
+      `Deposit ${size} into one of ${n}'s curated vaults via a third-party lending or vault venue on ${chain} (institutional curator — retail entry is through the vaults it manages) and keep the vault shares in the farming wallet.`,
+      `Add a second, smaller deposit into another ${n}-curated vault two weeks later, so the wallet shows activity across two managed strategies.`,
     ];
   }
   if (c.includes('allocator') || c.includes('capital')) {
     return [
-      `Deposit ${size} into ${n}'s main allocation vault on ${chain} and leave the receipt token unstaked in the farming wallet, so the balance is attributable to this wallet alone.`,
-      `Top the ${n} position up by about 25% after two weeks and record the share price both times; allocators reward sustained, growing balances over one-off deposits.`,
+      `Deposit ${size} into one of ${n}'s managed allocation vaults on ${chain} (retail entry is via its curated vaults) and leave the receipt token unstaked in the farming wallet.`,
+      `Top the ${n} vault position up by about 25% after two weeks and record the share price both times; allocators reward sustained, growing balances over one-off deposits.`,
     ];
   }
   if (c.includes('cdp') || c.includes('stablecoin') || c.includes('dual-token')) {
@@ -717,7 +789,7 @@ export const SIGNAL = { share: 0.3, tvl: 0.25, growth: 0.2, age: 0.15, chains: 0
 
 /** The one-line disclaimer the dashboard prints wherever the signal is explained. */
 export const SIGNAL_DISCLAIMER =
-  'Launch signal is a heuristic score from the snapshot\u2019s own record, not a prediction that a token will launch.';
+  'Launch signal (10–95) is the empirical percentile across the ranked board of five snapshot-derived parts, not a prediction that a token will launch.';
 
 /** Tokenised share per category over the whole snapshot (a protocol is tokenised if it records a cap). */
 export function categoryStats(
@@ -733,12 +805,12 @@ export function categoryStats(
   return stats;
 }
 
-/** The five 0..1 parts of one protocol's launch signal, and the weighted 0..100 score itself. */
+/** The five 0..1 parts of one protocol's launch signal, its raw 0..1 sum, and unstretched 0..100 score. */
 export function launchSignal(
   p: SnapshotProtocol,
   age: number | null,
   stats: Map<string | null, { total: number; tokenised: number }>,
-): { score: number; parts: { share: number; tvl: number; growth: number; age: number; chains: number } } {
+): { raw: number; score: number; parts: { share: number; tvl: number; growth: number; age: number; chains: number } } {
   const own = stats.get(p.category) ?? { total: 0, tokenised: 0 };
   let allTotal = 0;
   let allTokenised = 0;
@@ -758,20 +830,18 @@ export function launchSignal(
     age: age === null ? 0.5 : Math.min(age, MODEL.maturity_days) / MODEL.maturity_days,
     chains: Math.min(p.chains.length, 6) / 6,
   };
-  const score = Math.round(
-    100 *
-      clamp(
-        SIGNAL.share * parts.share +
-          SIGNAL.tvl * parts.tvl +
-          SIGNAL.growth * parts.growth +
-          SIGNAL.age * parts.age +
-          SIGNAL.chains * parts.chains,
-        0,
-        1,
-      ),
+  const raw = clamp(
+    SIGNAL.share * parts.share +
+      SIGNAL.tvl * parts.tvl +
+      SIGNAL.growth * parts.growth +
+      SIGNAL.age * parts.age +
+      SIGNAL.chains * parts.chains,
+    0,
+    1,
   );
   return {
-    score,
+    raw,
+    score: Math.round(100 * raw),
     parts: {
       share: round4(parts.share),
       tvl: round4(parts.tvl),
@@ -780,6 +850,25 @@ export function launchSignal(
       chains: round4(parts.chains),
     },
   };
+}
+
+/** Stretch raw 0..1 launch signals across the board via empirical percentile (mid-rank ties) into 10..95. */
+export function stretchLaunchSignals(raws: number[]): number[] {
+  const n = raws.length;
+  if (n === 0) return [];
+  if (n === 1) return [53];
+  const order = raws.map((raw, idx) => ({ raw, idx })).sort((a, b) => a.raw - b.raw);
+  const out = new Array<number>(n);
+  for (let i = 0; i < n; ) {
+    let j = i;
+    while (j < n && order[j]!.raw === order[i]!.raw) j++;
+    const avgIdx = (i + j - 1) / 2;
+    const pct = avgIdx / (n - 1);
+    const score = Math.round(10 + 85 * pct);
+    for (let k = i; k < j; k++) out[order[k]!.idx] = score;
+    i = j;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- farm verdict
@@ -813,6 +902,12 @@ function holdWeeks(age: number | null): number {
   return 4;
 }
 
+/** Categories where retail users interact through managed/curated vaults rather than a direct protocol deposit. */
+function isInstitutionalCurator(category: string | null): boolean {
+  const c = (category ?? '').toLowerCase();
+  return c.includes('curator') || c.includes('allocator');
+}
+
 /** A row's farm verdict: its level, and the one-line string the detail view prints over the plan. */
 export function farmVerdict(
   p: SnapshotProtocol,
@@ -823,25 +918,61 @@ export function farmVerdict(
   const weeks = holdWeeks(age);
   const ratio = implied / ((lo + hi) / 2);
   const tail = `about $${lo}\u2013$${hi} of costs over ${weeks} weeks against a ${usd(implied)} implied launch value`;
-  if (ratio >= 100_000) return { level: 'first', text: `Farm first: ${tail}` };
-  if (ratio >= 30_000) return { level: 'warm', text: `Cheap to keep warm: ${tail}` };
-  if (ratio >= 7_500) return { level: 'light', text: `Worth a light touch: ${tail}` };
-  return { level: 'pricey', text: `Expensive for its size \u2014 light touch only: ${tail}` };
+  const inst = isInstitutionalCurator(p.category)
+    ? ' Institutional model: retail entry is via its managed vaults, not a direct protocol deposit.'
+    : '';
+  if (ratio >= 100_000) return { level: 'first', text: `Farm first: ${tail}.${inst}` };
+  if (ratio >= 30_000) return { level: 'warm', text: `Cheap to keep warm: ${tail}.${inst}` };
+  if (ratio >= 7_500) return { level: 'light', text: `Worth a light touch: ${tail}.${inst}` };
+  return { level: 'pricey', text: `Expensive for its size \u2014 light touch only: ${tail}.${inst}` };
 }
 
 // ---------------------------------------------------------------- the board
 
-/** The plan's budget in one object: capital committed, out-of-pocket band, hold, weekly minutes. */
-export function farmBudget(r: { tvl_usd: number; age_days: number | null }): {
-  capital: string; cost_lo: number; cost_hi: number; weeks: number; minutes_per_week: number;
+/** The plan's budget in one object: capital committed, out-of-pocket band, hold, weekly minutes, capital tiers, and opportunity cost. */
+export function farmBudget(r: {
+  tvl_usd: number;
+  age_days: number | null;
+  chains: string[];
+  category: string | null;
+}): {
+  capital: string;
+  cost_lo: number;
+  cost_hi: number;
+  weeks: number;
+  minutes_per_week: number;
+  small_tier: string;
+  mid_tier: string;
+  opportunity_cost: string;
 } {
   const { lo, hi } = farmCostBand(r.tvl_usd);
+  const weeks = holdWeeks(r.age_days);
+  const primary = r.chains.length > 0 ? r.chains[0]! : 'its main chain';
+  const altChain = r.chains.length > 1 ? r.chains[1]! : null;
+  const highGas = primary === 'Ethereum' || primary === 'Bitcoin';
+  const inst = isInstitutionalCurator(r.category);
+  const smallOpp = Math.max(1, Math.round((500 * 0.045 * weeks) / 52));
+  const midOpp = Math.round((5000 * 0.045 * weeks) / 52);
+
+  const small_tier = highGas
+    ? `At ~$500, $${lo}–$${hi} of ${primary} fees eats ${Math.round((lo / 500) * 100)}–${Math.round((hi / 500) * 100)}% of capital — batch actions into 2–3 weekend txs${altChain ? ` or route via ${altChain}` : ''}; expect base-tier eligibility only.`
+    : `At ~$500, ${primary} fees (~$${Math.min(lo, 25)}–$${Math.min(hi, 60)}) stay modest; focus on one clean ${inst ? 'managed vault' : 'core'} position held all ${weeks} weeks for base-tier eligibility.`;
+
+  const mid_tier = inst
+    ? `At ~$5,000, gas is under ~${Math.max(1, Math.round((hi / 5000) * 100))}% of capital; split across two curated vaults${altChain ? ` (including ${altChain})` : ''} to capture points share without whale dilution.`
+    : `At ~$5,000, gas stays under ~${Math.max(1, Math.round((hi / 5000) * 100))}% of capital; split into 2–3 sessions${altChain ? ` across ${primary} and ${altChain}` : ''} for stronger points-per-dollar coverage.`;
+
+  const opportunity_cost = `Locking capital for ${weeks} weeks foregoes ~4.5% baseline yield (~$${smallOpp} on $500, ~$${midOpp} on $5,000), plus smart-contract and withdrawal-queue risk.`;
+
   return {
     capital: positionFor(r.tvl_usd),
     cost_lo: lo,
     cost_hi: hi,
-    weeks: holdWeeks(r.age_days),
+    weeks,
     minutes_per_week: 15,
+    small_tier,
+    mid_tier,
+    opportunity_cost,
   };
 }
 
@@ -873,6 +1004,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const v = impliedValue(p, snapshot.as_of, peers, model);
     return { p, v, sig: launchSignal(p, v.age, stats), verdict: farmVerdict(p, v.age, v.implied) };
   });
+  const stretched = stretchLaunchSignals(scored.map((s) => s.sig.raw));
+  for (let i = 0; i < scored.length; i++) scored[i]!.sig.score = stretched[i]!;
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
   const watch = new Set(snapshot.watchlist);
   return scored.map((s, i) => ({
@@ -898,6 +1031,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       peer_multiple: round4(s.v.multiple),
       peer_count: s.v.peerCount,
       peer_scope: s.v.scope,
+      peer_confidence: s.v.confidence,
+      peer_weight: round4(s.v.weight),
       growth_pct: round4(s.v.growthPct),
       growth_factor: round4(s.v.growthF),
       maturity_factor: round4(s.v.maturityF),
@@ -939,7 +1074,13 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const categories: CategoryMultiple[] = [...peers.byCategory.entries()]
-    .map(([category, v]) => ({ category, peers: v.peers, multiple: round4(v.multiple) }))
+    .map(([category, v]) => ({
+      category,
+      peers: v.peers,
+      multiple: round4(v.multiple),
+      raw_multiple: round4(v.raw_multiple),
+      weight: round4(v.weight),
+    }))
     .sort((a, b) => b.peers - a.peers || (a.category < b.category ? -1 : 1));
   const radar: RadarData = {
     as_of: snapshot.as_of,
@@ -981,6 +1122,8 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
       peer_multiple: r.model.peer_multiple,
       peer_count: r.model.peer_count,
       peer_scope: r.model.peer_scope,
+      peer_confidence: r.model.peer_confidence,
+      peer_weight: r.model.peer_weight,
       peers: r.category === null ? [] : (peers.peersByCategory.get(r.category) ?? []),
       category_peers: r.category === null ? 0 : (peers.countByCategory.get(r.category) ?? 0),
       category_median: r.category === null ? null : (peers.medianByCategory.get(r.category) ?? null),

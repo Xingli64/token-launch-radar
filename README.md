@@ -27,15 +27,24 @@ multiple from the snapshot's own market evidence:
 
 - For every tokenised protocol in the snapshot with a positive market cap, take
   `mcap_usd / tvl_usd`, winsorised into [0.02, 20] (zero/negative caps carry no market signal and
-  are excluded from the peer set). A pre-token protocol is valued at the **median multiple of its
-  own category** when the category has at least 4 tokenised peers, otherwise at the global median;
-  the result is clamped into [0.05, 5]. The peer set's quartile multiples give each row a range.
+  are excluded from the peer set). When a category has at least 2 tokenised peers, its median
+  multiple is smoothly shrunk in log-space toward the global median (`0.2138x`) with empirical-Bayes
+  weight `w = n / (n + 4)` (`multiple = cat^w × global^(1 - w)`), clamped into [0.05, 5];
+  categories with fewer than 2 tokenised peers fall back to the global median (`w = 0`). The same
+  shrinkage applies to the quartile multiples and peer median TVLs used for ranges and size scaling.
+  Each row displays a confidence dot: green (`8+` category peers), amber (`2–7` shrunk), or grey
+  (`0–1` global fallback).
 - `implied = TVL x peer multiple x growth x maturity x breadth x size factor`. The size factor,
   `(TVL / peer median TVL)^(b-1)`, discounts the multiple as a protocol outgrows its peers — market
   cap grows slower than TVL. The growth weight, maturity span and size exponent `b` are fitted
-  inside the program by leave-one-out validation on the snapshot's tokenised protocols
-  (fitted: growth 0.2, maturity span 0.25, b = 0.5; median held-out error x/3.27, 26.4% within 2x,
-  against x/4.03 and 22.0% for the flat-multiple baseline fitted the same way).
+  inside the program by leave-one-out validation on the snapshot's 91 tokenised peers in categories
+  with at least 4 peers (fitted: growth 0.2, maturity span 0.25, `b = 0.4`; median held-out error
+  `x/2.86`, `34.1%` within 2x, against `x/4.07` and `18.7%` for the flat-multiple baseline fitted the
+  same way).
+- **Launch signal (10–95).** Computed from the same five snapshot-derived parts (`share` 0.30, `tvl`
+  0.25, `growth` 0.20, `age` 0.15, `chains` 0.10) and stretched across the ranked board via
+  empirical percentile (`10 + 85 x percentile`, mid-rank for ties). It is a heuristic score, never
+  a prediction that a token will launch.
 
 Every constant is in `lib/model.ts` and restated in the dashboard's methodology section, so any row
 can be recomputed from the snapshot alone. The model is a pure function of the snapshot's fields —
@@ -47,8 +56,10 @@ All 40 watchlist protocols; every pre-token protocol above the $50M floor that p
 watchlist's own product test yet is omitted by the house rule (20 above-floor finds, labelled as
 their own tier); plus the pre-token protocols below the floor passing the same test (138 early):
 198 ranked rows, each with a six-step farm plan whose steps carry a cost and a time estimate, a
-budget summary, and a peer-quartile value range. Protocols whose token already trades are never ranked; the
-dashboard shows the top 24 separately, at the market's own values, as the peer evidence.
+budget summary with capital tiers (~$500 small / ~$5,000 mid) and capital-lockup opportunity cost,
+explicit institutional-vault guidance for curator/allocator categories, and a peer-quartile value
+range. Protocols whose token already trades are never ranked; the dashboard shows the top 24
+separately, at the market's own values, as the peer evidence.
 
 ## Layout
 

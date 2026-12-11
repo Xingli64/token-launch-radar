@@ -132,9 +132,24 @@ const VERDICTS = { first: 'FARM FIRST', warm: 'KEEP WARM', light: 'LIGHT TOUCH',
 const verdictPill = (r) => `<span class="vd vd-${esc(r.farm_verdict_level)}">${VERDICTS[r.farm_verdict_level] ?? ''}</span>`;
 const TIER_LABELS = { watchlist: 'WATCHLIST', 'above-floor': 'ABOVE-FLOOR FIND', early: 'EARLY' };
 const tierPill = (r) => `<span class="tiermark tier-${esc(r.tier)}">${TIER_LABELS[r.tier] ?? ''}</span>`;
+const CONF_LABELS = {
+  high: `Sufficient category peers (${R.model.high_conf_peers}+)`,
+  shrunk: `Shrunk toward global (${R.model.min_peers}–${R.model.high_conf_peers - 1} peers)`,
+  fallback: `Global median fallback (0–${R.model.min_peers - 1} peer)`,
+};
+const confDot = (r) => `<i class="conf conf-${esc(r.peer_confidence)}" title="${esc(CONF_LABELS[r.peer_confidence] ?? '')}"></i>`;
+const confLegendHtml =
+  `<div class="legend"><strong>Multiple confidence:</strong>` +
+  `<span><i class="conf conf-high"></i>Sufficient category peers (${R.model.high_conf_peers}+)</span>` +
+  `<span><i class="conf conf-shrunk"></i>Shrunk toward global (${R.model.min_peers}–${R.model.high_conf_peers - 1} peers)</span>` +
+  `<span><i class="conf conf-fallback"></i>Global fallback (&lt;${R.model.min_peers} peers)</span></div>`;
 
-/** The launch signal cell, shaded by strength. */
-const sigCell = (v) => `<td class="num sig ${v >= 40 ? 'shi' : v >= 25 ? 'smid' : 'slo'}">${v}</td>`;
+const boardLegend = document.createElement('div');
+boardLegend.innerHTML = confLegendHtml;
+$('board').parentNode.insertBefore(boardLegend.firstChild, $('board'));
+
+/** The launch signal cell, shaded by strength on the 10–95 stretched scale. */
+const sigCell = (v) => `<td class="num sig ${v >= 70 ? 'shi' : v >= 40 ? 'smid' : 'slo'}">${v}</td>`;
 
 function render() {
   document.querySelectorAll('#board th.sortable').forEach((th) => {
@@ -151,7 +166,7 @@ function render() {
       <td>${esc(r.category ?? '—')}</td>
       <td class="num cell">${barCell(r.tvl_usd, maxTvl, 'tvl')}</td>
       <td class="num">${pct(r.change_7d)}</td>
-      <td class="num cell">${barCell(r.implied_value_usd, maxImplied, 'imp')}<span class="range">${money(r.implied_low_usd)} – ${money(r.implied_high_usd)}</span></td>
+      <td class="num cell"><i class="cb imp" style="width:${barW(r.implied_value_usd, maxImplied)}%"></i><span>${confDot(r)}${money(r.implied_value_usd)}</span><span class="range">${money(r.implied_low_usd)} – ${money(r.implied_high_usd)}</span></td>
       <td class="num">${mult(r.implied_per_tvl)}</td>
       ${sigCell(r.launch_signal)}
       <td class="chains">${esc(r.chains.slice(0, 3).join(', '))}${r.chains.length > 3 ? ` +${r.chains.length - 3}` : ''}</td>
@@ -175,26 +190,27 @@ function peerSection(r) {
       <p class="note">No protocol in ${esc(r.category ?? 'this category')} records a token in the snapshot, so there is no
       category evidence to show: this row is valued at the global median multiple, ${mult(r.peer_multiple)}, taken from
       ${r.peer_count} tokenised protocols across all categories.</p>
+      ${confLegendHtml}
     </div>`;
   }
-  const usedCategory = r.peer_scope.startsWith('category');
   const capNote = r.category_peers > r.peers.length
     ? `<p class="note">The ${r.peers.length} largest of the category's ${r.category_peers} tokenised peers by market cap are shown; the median is taken over all ${r.category_peers}.</p>`
     : '';
-  const fallback = usedCategory ? '' : `<p class="note">${esc(r.name)} is valued at the global median, ${mult(r.peer_multiple)}: its own
-    category has only ${r.category_peers} tokenised peer${r.category_peers === 1 ? '' : 's'} in the snapshot, fewer than the
-    ${R.model.min_peers} the model needs before it trusts a category median of its own.</p>`;
+  const weightPct = Math.round(r.peer_weight * 100);
+  const confNote = r.peer_confidence === 'fallback'
+    ? `<p class="note">${esc(r.name)} uses the global median ${mult(r.peer_multiple)}: its category has only ${r.category_peers} tokenised peer${r.category_peers === 1 ? '' : 's'}, fewer than the ${R.model.min_peers} minimum required for shrinkage.</p>`
+    : `<p class="note">Empirical-Bayes shrinkage blends this category's raw median (${mult(r.category_median ?? r.peer_multiple)}, ${r.category_peers} peers, weight ${weightPct}%) with the global median (${mult(R.global_multiple)}) in log-space to produce ${mult(r.peer_multiple)}.</p>`;
   return `<div class="peers">
     <h3>Peer evidence — tokenised ${esc(r.category ?? '')} protocols</h3>
     <table>
       <thead><tr><th>Protocol</th><th class="num">TVL</th><th class="num">Market cap</th><th class="num">Mcap / TVL</th></tr></thead>
       <tbody>
         ${r.peers.map((p) => `<tr><td class="name">${esc(p.name)}</td><td class="num">${money(p.tvl_usd)}</td><td class="num">${money(p.mcap_usd)}</td><td class="num">${mult(p.multiple)}</td></tr>`).join('')}
-        <tr class="medianrow"><td>Median of ${r.category_peers} peer${r.category_peers === 1 ? '' : 's'}</td><td class="num">—</td><td class="num">—</td><td class="num">${mult(r.category_median ?? r.peer_multiple)}</td></tr>
+        <tr class="medianrow"><td>Raw median of ${r.category_peers} peer${r.category_peers === 1 ? '' : 's'} (shrunk to ${mult(r.peer_multiple)})</td><td class="num">—</td><td class="num">—</td><td class="num">${mult(r.category_median ?? r.peer_multiple)}</td></tr>
         <tr class="selfrow"><td class="name">${esc(r.name)} — this protocol, at its implied value</td><td class="num">${money(r.tvl_usd)}</td><td class="num">${money(r.implied_value_usd)}</td><td class="num">${mult(r.implied_per_tvl)}</td></tr>
       </tbody>
     </table>
-    ${capNote}${fallback}
+    ${capNote}${confNote}${confLegendHtml}
   </div>`;
 }
 
@@ -202,18 +218,20 @@ function showDetail() {
   const r = R.rows.find((x) => x.slug === state.selected);
   const box = $('detail');
   if (!r) { box.hidden = true; return; }
-  const peers = r.peer_count > 0 ? `${r.peer_count} tokenised peers` : 'the global peer set';
+  const multWhy = r.peer_confidence === 'fallback'
+    ? `Global median across ${r.peer_count} tokenised protocols (${r.peer_scope}); base value is TVL x this multiple.`
+    : `${Math.round(r.peer_weight * 100)}% category weight (${r.peer_count} peers, raw median ${mult(r.category_median ?? r.peer_multiple)}) shrunk toward global ${mult(R.global_multiple)}; base value is TVL x this multiple.`;
   box.innerHTML = `
     <div class="head">
       <h2>${esc(r.name)} <span class="rank">#${r.rank} of ${R.board_size}</span></h2>
       <button class="close" id="close">Close</button>
     </div>
     <dl class="facts">
-      <div><dt>Implied value</dt><dd>${money(r.implied_value_usd)}</dd></div>
+      <div><dt>Implied value</dt><dd>${confDot(r)}${money(r.implied_value_usd)}</dd></div>
       <div><dt>Peer range (q1–q3)</dt><dd>${money(r.implied_low_usd)} – ${money(r.implied_high_usd)}</dd></div>
       <div><dt>TVL (snapshot)</dt><dd>${money(r.tvl_usd)}</dd></div>
       <div><dt>Implied / TVL</dt><dd>${mult(r.implied_per_tvl)}</dd></div>
-      <div><dt>Launch signal</dt><dd>${r.launch_signal} / 100</dd></div>
+      <div><dt>Launch signal</dt><dd>${r.launch_signal} <span style="color:var(--faint);font-size:12px">(10–95)</span></dd></div>
       <div><dt>7d TVL change</dt><dd>${r.change_7d === null ? 'not reported' : `${r.change_7d.toFixed(1)}%`}</dd></div>
       <div><dt>Category</dt><dd style="font-family:var(--sans);font-size:14px">${esc(r.category ?? 'none recorded')}</dd></div>
       <div><dt>Running, no token</dt><dd>${ageText(r.age_days)}</dd></div>
@@ -229,11 +247,16 @@ function showDetail() {
         <div><dt>Hold</dt><dd>${r.farm_budget.weeks} weeks</dd></div>
         <div><dt>Time</dt><dd>~${r.farm_budget.minutes_per_week} min / week</dd></div>
       </dl>
+      <div class="budget-tiers">
+        <div><strong>Small (~$500):</strong> ${esc(r.farm_budget.small_tier)}</div>
+        <div><strong>Mid (~$5,000):</strong> ${esc(r.farm_budget.mid_tier)}</div>
+        <div><strong>Opportunity cost:</strong> ${esc(r.farm_budget.opportunity_cost)}</div>
+      </div>
       <ol>${r.farm_steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
     </div>
     <div class="factors">
       <h3>How the model got this value</h3>
-      ${factor('Peer multiple', mult(r.peer_multiple), r.peer_multiple * 40, `Median market-cap-to-TVL of ${peers} in ${r.peer_scope}; the base value is TVL x this multiple.`)}
+      ${factor('Peer multiple', mult(r.peer_multiple), r.peer_multiple * 40, multWhy)}
       ${factor('Growth factor', mult(r.growth_factor), (r.growth_factor - 0.6) * 100, `Seven-day TVL change of ${r.change_7d === null ? '0% (unreported counts as flat)' : `${r.change_7d.toFixed(1)}%`}, clamped to [-50%, +100%] and weighted at ${R.model.growth_weight} — the fitted weight, see Methodology.`)}
       ${factor('Maturity factor', mult(r.maturity_factor), (r.maturity_factor - 0.7) * 160, r.age_days === null ? 'First-tracked date not recorded, so this factor is neutral at 1.00x.' : `${ageText(r.age_days)} running with no token, on a scale that tops out at 4 years.`)}
       ${factor('Breadth factor', mult(r.breadth_factor), (r.breadth_factor - 0.98) * 500, `Live on ${r.chains.length} chain${r.chains.length === 1 ? '' : 's'}: ${esc(r.chains.join(', ') || 'none recorded')}. Each extra chain past the first adds 3%, up to five.`)}
@@ -241,7 +264,7 @@ function showDetail() {
       <p class="note">Implied value = TVL x peer multiple x growth x maturity x breadth x size factor. The peer range above re-runs the same formula at the peer set's first and third quartile multiples, so the uncertainty is the peers' own spread. Every input is a field of the sealed snapshot; no protocol is named anywhere in the model.</p>
     </div>
     <div class="factors">
-      <h3>Launch signal — ${r.launch_signal} of 100</h3>
+      <h3>Launch signal — ${r.launch_signal} (10–95 empirical percentile)</h3>
       ${factor('Category tokenised share', `${Math.round(r.signal_parts.share * 100)}%`, r.signal_parts.share * 100, `Share of ${esc(r.category ?? 'all')} protocols in the snapshot that already record a token; weighted ${R.signal_weights.share}.`)}
       ${factor('TVL tier', money(r.tvl_usd), r.signal_parts.tvl * 100, `TVL on a log scale from $1M to $10B; weighted ${R.signal_weights.tvl}.`)}
       ${factor('7d growth', r.change_7d === null ? 'not reported' : `${r.change_7d.toFixed(1)}%`, r.signal_parts.growth * 100, `Seven-day TVL change on the model's clamped scale; weighted ${R.signal_weights.growth}.`)}
@@ -282,13 +305,16 @@ $('method').innerHTML = `
   protocol's size, using only figures inside the sealed snapshot:</p>
   <p class="formula">implied = TVL x peer multiple x growth x maturity x breadth x size factor</p>
   <ul>
-    <li><strong>Peer multiple.</strong> For every protocol in the snapshot that already records a token, take
-    market cap / TVL, winsorised into [${M.peer_floor}, ${M.peer_cap}] so one mania or one dead token cannot bend a
-    category. A protocol is valued at the <strong>median multiple of its own category</strong> when that category has at
-    least ${M.min_peers} tokenised peers; otherwise at the global median, <strong>${mult(R.global_multiple)}</strong>. The chosen
-    multiple is clamped into [${M.mult_floor}, ${M.mult_cap}]. Protocols recording a zero or negative market cap are
-    excluded from the peer set: they carry no market signal, and winsorising them to the floor would drag
-    every median down. The same formula at the peer set's quartile multiples gives each row's peer range.</li>
+    <li><strong>Peer multiple (smooth shrinkage).</strong> For every protocol in the snapshot that already records a positive
+    market cap, take market cap / TVL, winsorised into [${M.peer_floor}, ${M.peer_cap}] so one mania or one dead token cannot
+    bend a category. Categories with at least ${M.min_peers} tokenised peers use empirical-Bayes shrinkage in log-space toward
+    the global median (<strong>${mult(R.global_multiple)}</strong>) with weight w = n / (n + ${M.shrinkage_k}): multiple = cat<sup>w</sup> &times;
+    global<sup>1 &minus; w</sup>, clamped into [${M.mult_floor}, ${M.mult_cap}]. Categories with fewer than ${M.min_peers} peers
+    fall back to the global median (w = 0). Quartile multiples and peer median TVLs are shrunk the same way to keep ranges consistent.</li>
+    <li><strong>Confidence tags.</strong> Every row's implied value carries a coloured dot showing peer-multiple source:
+    <i class="conf conf-high"></i>green = ${M.high_conf_peers}+ peers (high category weight),
+    <i class="conf conf-shrunk"></i>amber = ${M.min_peers}–${M.high_conf_peers - 1} peers (shrunk toward global),
+    <i class="conf conf-fallback"></i>grey = 0–${M.min_peers - 1} peers (global median fallback).</li>
     <li><strong>Size factor.</strong> (TVL / peer set's median TVL)<sup>${M.size_exponent} − 1</sup>, clamped into
     [${M.size_min}, ${M.size_max}]. Market cap grows slower than TVL — a $3B protocol does not trade at ten times a
     $300M peer's cap — so the multiple is centred on the peers' own median size and discounted as a
@@ -301,15 +327,15 @@ $('method').innerHTML = `
     the factor is exactly 1.00 — neutral, never a guessed age.</li>
     <li><strong>Breadth factor.</strong> 1 + ${M.breadth_step} per chain past the first, up to ${M.breadth_max_extra} extra chains: more deployed
     surface for a launch to land on.</li>
-    <li><strong>Launch signal.</strong> A separate 0–100 heuristic per row, not an input to the value above:
-    the share of its category that already records a token (weight ${SW.share}), its TVL tier on a $1M–$10B log
-    scale (${SW.tvl}), its 7-day growth (${SW.growth}), how long it has run with no token (${SW.age}) and its chain
-    count (${SW.chains}). ${esc(R.signal_disclaimer)}</li>
+    <li><strong>Launch signal (10–95 empirical percentile).</strong> A separate heuristic per row, not an input to the value above:
+    the five snapshot parts — category tokenised share (${SW.share}), TVL on a $1M–$10B log scale (${SW.tvl}), 7-day growth (${SW.growth}),
+    tokenless age (${SW.age}) and chain count (${SW.chains}) — are summed and stretched by empirical percentile across the ranked
+    board via 10 + 85 &times; percentile (mid-rank for ties). ${esc(R.signal_disclaimer)}</li>
   </ul>
   <h3 style="margin-top:18px">Fitted and backtested on the snapshot itself</h3>
   <p>The growth weight, maturity span and size exponent above were not asserted. Before ranking anything,
   the program fits them against the snapshot's own tokenised protocols: every tokenised protocol in a category
-  with at least ${M.min_peers} tokenised peers is valued by this same model with <strong>itself left out of the peer
+  with at least ${M.val_min_peers} tokenised peers is valued by this same shrunk-multiple model with <strong>itself left out of the peer
   set</strong> (leave-one-out), over a grid of growth weights (0.2 to 1.0), maturity spans (0 to 0.75) and size
   exponents (0.4 to 1.0), and the triple with the lowest median absolute log<sub>10</sub> error against the protocols'
   actual market caps is the one the board is then ranked with. The same fit with the exponent forced to 1 —
@@ -336,10 +362,10 @@ $('method').innerHTML = `
   Each row is labelled with its tier. Protocols whose token already trades are never ranked; the top
   ${R.live_size} of them sit in the reference table above at the market's own values. The same function scores
   every row — no protocol is named in the model, and the board's order is the model's order.</p>
-  <h3 style="margin-top:18px">Peer multiples by category (median market cap / TVL)</h3>
+  <h3 style="margin-top:18px">Peer multiples by category (shrunk toward global ${mult(R.global_multiple)}, k = ${M.shrinkage_k})</h3>
   <table>
-    <thead><tr><th>Category</th><th>Multiple, relative to the richest category</th><th class="num">Tokenised peers</th><th class="num">Median multiple</th></tr></thead>
-    <tbody>${R.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="catcell"><span class="catbar"><i style="width:${Math.max(2, Math.round((100 * c.multiple) / maxCatMult))}%"></i></span></td><td class="num">${c.peers}</td><td class="num">${mult(c.multiple)}</td></tr>`).join('')}</tbody>
+    <thead><tr><th>Category</th><th>Effective multiple, relative to richest</th><th class="num">Peers</th><th class="num">Raw median</th><th class="num">Weight</th><th class="num">Shrunk mult</th></tr></thead>
+    <tbody>${R.categories.map((c) => `<tr><td>${esc(c.category)}</td><td class="catcell"><span class="catbar"><i style="width:${Math.max(2, Math.round((100 * c.multiple) / maxCatMult))}%"></i></span></td><td class="num">${c.peers}</td><td class="num">${mult(c.raw_multiple)}</td><td class="num">${Math.round(c.weight * 100)}%</td><td class="num">${mult(c.multiple)}</td></tr>`).join('')}</tbody>
   </table>`;
 
 $('provenance').textContent = `Data: ${R.source}. The board, the farm plans and this page were generated by the entry program from that one sealed snapshot; nothing was fetched when you opened it.`;
