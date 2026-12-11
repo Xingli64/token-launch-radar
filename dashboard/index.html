@@ -12,15 +12,13 @@
     <span class="blip" aria-hidden="true"></span>
     <div>
       <h1>Token Launch Radar</h1>
-      <p class="tagline">Pre-token protocols ranked by an implied token value derived from the market's own peer multiples.</p>
+      <p class="tagline">Pre-token protocols ranked by an implied token value from the market's own peer multiples — size-aware, fitted and backtested on the snapshot itself.</p>
     </div>
   </div>
   <dl class="stats" id="stats"></dl>
 </header>
 
-<section class="signalband" id="signal" aria-label="Board signals"></section>
-
-<section class="integrity" id="integrity" aria-label="Integrity"></section>
+<section class="strip" id="strip" aria-label="Board signals and integrity"></section>
 
 <nav class="controls" aria-label="Board controls">
   <label class="ctl grow">Search
@@ -32,11 +30,19 @@
   <label class="ctl">Chain
     <select id="chain"><option value="">All chains</option></select>
   </label>
-  <label class="ctl check">
-    <input id="watch" type="checkbox"> Watchlist only
+  <label class="ctl">Farm verdict
+    <select id="verdict"><option value="">Any verdict</option><option value="first">Farm first</option><option value="warm">Keep warm</option><option value="light">Light touch</option><option value="pricey">Pricey</option></select>
   </label>
   <span class="shown" id="shown"></span>
 </nav>
+<div class="presets" id="presets" role="group" aria-label="Board presets">
+  <button data-preset="all" class="on">All ranked</button>
+  <button data-preset="watchlist">Watchlist 40</button>
+  <button data-preset="above-floor">Above-floor finds</button>
+  <button data-preset="early">Early, below floor</button>
+  <button data-preset="farm-first">Farm first, by launch signal</button>
+  <button data-preset="movers">Strong movers, 7d</button>
+</div>
 
 <main>
   <section aria-label="Ranked board">
@@ -48,9 +54,9 @@
           <th data-key="category" class="sortable">Category</th>
           <th data-key="tvl_usd" class="num sortable">TVL</th>
           <th data-key="change_7d" class="num sortable">7d change</th>
-          <th data-key="implied_value_usd" class="num sortable">Implied value</th>
-          <th data-key="implied_per_tvl" class="num sortable">Implied / TVL</th>
-          <th data-key="launch_signal" class="num sortable">Launch signal</th>
+          <th data-key="implied_value_usd" class="num sortable">Implied (range)</th>
+          <th data-key="implied_per_tvl" class="num sortable">Impl/TVL</th>
+          <th data-key="launch_signal" class="num sortable">Signal</th>
           <th>Chains</th>
         </tr>
       </thead>

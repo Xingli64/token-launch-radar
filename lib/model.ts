@@ -72,6 +72,10 @@ export interface ModelConstants {
   maturity_days: number;
   breadth_step: number;
   breadth_max_extra: number;
+  /** Size exponent b: implied scales as TVL^b around the peer set's median TVL (b=1 is v3). */
+  size_exponent: number;
+  size_min: number;
+  size_max: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -88,10 +92,13 @@ export const MODEL: ModelConstants = {
   maturity_days: 1460,
   breadth_step: 0.03,
   breadth_max_extra: 5,
+  size_exponent: 0.6,
+  size_min: 0.25,
+  size_max: 4,
 };
 
 /** The model's version label, shown on the dashboard next to the formula. */
-export const MODEL_VERSION = 'peer-multiple-2';
+export const MODEL_VERSION = 'peer-multiple-3 (size-aware, v4)';
 
 /** How many early (below-floor) pre-token protocols join the 40 watchlist rows: 200 rows in all. */
 export const EARLY_ROWS = 160;
@@ -114,8 +121,13 @@ export interface BoardRow {
   symbol: string | null;
   token_status: 'pre-token';
   watchlist: boolean;
+  /** watchlist = house list; above-floor = pre-token at/above floor the watchlist omits; early = below floor. */
+  tier: 'watchlist' | 'above-floor' | 'early';
   age_days: number | null;
   implied_value_usd: number;
+  /** Peer-quartile range around the implied value (q1/q3 peer multiples, same factors). */
+  implied_low_usd: number;
+  implied_high_usd: number;
   model: {
     peer_multiple: number;
     peer_count: number;
@@ -124,6 +136,8 @@ export interface BoardRow {
     growth_factor: number;
     maturity_factor: number;
     breadth_factor: number;
+    size_factor: number;
+    peer_ref_tvl_usd: number;
   };
   /** The 0..100 launch-signal heuristic and its five 0..1 parts (see launchSignal). */
   launch_signal: number;
@@ -158,7 +172,10 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   watchlist: boolean;
+  tier: 'watchlist' | 'above-floor' | 'early';
   implied_value_usd: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   implied_per_tvl: number;
   peer_multiple: number;
   peer_count: number;
@@ -172,6 +189,10 @@ export interface RadarRow {
   growth_factor: number;
   maturity_factor: number;
   breadth_factor: number;
+  size_factor: number;
+  peer_ref_tvl_usd: number;
+  /** Farm budget summary derived from the plan's own tiers. */
+  farm_budget: { capital: string; cost_lo: number; cost_hi: number; weeks: number; minutes_per_week: number };
   launch_signal: number;
   signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
   farm_verdict: string;
@@ -223,6 +244,7 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  above_floor_size: number;
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
@@ -256,11 +278,21 @@ function median(values: number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+/** A quantile of a non-empty list, nearest-rank. */
+function quantile(values: number[], q: number): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(q * sorted.length)))]!;
+}
+
 /** The peer evidence: per-category median mcap/TVL multiples and the global fallback. */
 export interface PeerTable {
   global: number;
   globalPeers: number;
-  byCategory: Map<string, { multiple: number; peers: number }>;
+  /** Median TVL of all tokenised peers: the size factor's centre for the global fallback. */
+  globalRefTvl: number;
+  globalQ1: number;
+  globalQ3: number;
+  byCategory: Map<string, { multiple: number; peers: number; ref_tvl: number; q1: number; q3: number }>;
   /** Every category's median over its winsorised ratios, however few peers it has (display evidence). */
   medianByCategory: Map<string, number>;
   /** Every category's tokenised peers, largest market cap first, capped at PEER_LIST_CAP entries. */
@@ -274,47 +306,75 @@ export interface PeerTable {
  * a market cap and a positive TVL; its raw multiple is winsorised before any median is taken.
  */
 export function peerTable(snapshot: Snapshot, model: ModelConstants = MODEL): PeerTable {
-  return peerTableFrom(snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0), model);
+  // A zero or negative market cap carries no market signal: v3 already refused such protocols as
+  // validation targets yet kept them as peers, winsorised to the floor, dragging every median
+  // down. v4 excludes them from the peer set too, on the same principle.
+  return peerTableFrom(snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0), model);
 }
 
 /** The peer table over an explicit tokenised list — the leave-one-out fit passes the list minus one. */
 export function peerTableFrom(tokenised: SnapshotProtocol[], model: ModelConstants = MODEL): PeerTable {
   const winsor = (p: SnapshotProtocol): number => clamp(p.mcap_usd! / p.tvl_usd, model.peer_floor, model.peer_cap);
-  const global = clamp(median(tokenised.map(winsor)), model.mult_floor, model.mult_cap);
+  const globalRatios = tokenised.map(winsor);
+  const global = clamp(median(globalRatios), model.mult_floor, model.mult_cap);
+  const globalRefTvl = median(tokenised.map((p) => p.tvl_usd));
+  const globalQ1 = clamp(quantile(globalRatios, 0.25), model.mult_floor, model.mult_cap);
+  const globalQ3 = clamp(quantile(globalRatios, 0.75), model.mult_floor, model.mult_cap);
   const groups = new Map<string, number[]>();
+  const tvls = new Map<string, number[]>();
   const entries = new Map<string, PeerEntry[]>();
   for (const p of tokenised) {
     if (p.category === null) continue;
     const list = groups.get(p.category) ?? [];
     list.push(winsor(p));
     groups.set(p.category, list);
+    const tl = tvls.get(p.category) ?? [];
+    tl.push(p.tvl_usd);
+    tvls.set(p.category, tl);
     const named = entries.get(p.category) ?? [];
     named.push({ name: p.name, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, multiple: round4(winsor(p)) });
     entries.set(p.category, named);
   }
-  const byCategory = new Map<string, { multiple: number; peers: number }>();
+  const byCategory = new Map<string, { multiple: number; peers: number; ref_tvl: number; q1: number; q3: number }>();
   const medianByCategory = new Map<string, number>();
   const peersByCategory = new Map<string, PeerEntry[]>();
   const countByCategory = new Map<string, number>();
   for (const [category, ratios] of groups) {
     medianByCategory.set(category, round4(clamp(median(ratios), model.mult_floor, model.mult_cap)));
     if (ratios.length >= model.min_peers) {
-      byCategory.set(category, { multiple: clamp(median(ratios), model.mult_floor, model.mult_cap), peers: ratios.length });
+      byCategory.set(category, {
+        multiple: clamp(median(ratios), model.mult_floor, model.mult_cap),
+        peers: ratios.length,
+        ref_tvl: median(tvls.get(category) ?? [globalRefTvl]),
+        q1: clamp(quantile(ratios, 0.25), model.mult_floor, model.mult_cap),
+        q3: clamp(quantile(ratios, 0.75), model.mult_floor, model.mult_cap),
+      });
     }
     const named = (entries.get(category) ?? []).sort((a, b) => b.mcap_usd - a.mcap_usd || (a.name < b.name ? -1 : 1));
     countByCategory.set(category, named.length);
     peersByCategory.set(category, named.slice(0, PEER_LIST_CAP));
   }
-  return { global, globalPeers: tokenised.length, byCategory, medianByCategory, peersByCategory, countByCategory };
+  return { global, globalPeers: tokenised.length, globalRefTvl, globalQ1, globalQ3, byCategory, medianByCategory, peersByCategory, countByCategory };
 }
 
 /** The multiple one protocol is valued at, and the evidence behind it. */
-export function multipleFor(p: SnapshotProtocol, peers: PeerTable): { multiple: number; peerCount: number; scope: string } {
+export function multipleFor(
+  p: SnapshotProtocol,
+  peers: PeerTable,
+): { multiple: number; peerCount: number; scope: string; refTvl: number; q1: number; q3: number } {
   if (p.category !== null) {
     const hit = peers.byCategory.get(p.category);
-    if (hit !== undefined) return { multiple: hit.multiple, peerCount: hit.peers, scope: `category ${p.category}` };
+    if (hit !== undefined)
+      return { multiple: hit.multiple, peerCount: hit.peers, scope: `category ${p.category}`, refTvl: hit.ref_tvl, q1: hit.q1, q3: hit.q3 };
   }
-  return { multiple: peers.global, peerCount: peers.globalPeers, scope: 'all categories (fallback: this category has too few tokenised peers of its own)' };
+  return {
+    multiple: peers.global,
+    peerCount: peers.globalPeers,
+    scope: 'all categories (fallback: this category has too few tokenised peers of its own)',
+    refTvl: peers.globalRefTvl,
+    q1: peers.globalQ1,
+    q3: peers.globalQ3,
+  };
 }
 
 /** The four factors and the implied value one protocol gets. A pure function of the snapshot. */
@@ -323,15 +383,25 @@ export function impliedValue(
   asOf: string,
   peers: PeerTable,
   model: ModelConstants = MODEL,
-): { implied: number; multiple: number; peerCount: number; scope: string; growthPct: number; growthF: number; maturityF: number; breadthF: number; age: number | null } {
-  const { multiple, peerCount, scope } = multipleFor(p, peers);
+): {
+  implied: number; impliedLow: number; impliedHigh: number; multiple: number; peerCount: number; scope: string;
+  growthPct: number; growthF: number; maturityF: number; breadthF: number; sizeF: number; refTvl: number; age: number | null;
+} {
+  const { multiple, peerCount, scope, refTvl, q1, q3 } = multipleFor(p, peers);
   const age = ageDays(asOf, p.listed_at);
   const growthPct = clamp(typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0, model.growth_min, model.growth_max);
   const growthF = 1 + (growthPct / 100) * model.growth_weight;
   const maturityF = age === null ? 1 : model.maturity_base + model.maturity_span * (Math.min(age, model.maturity_days) / model.maturity_days);
   const breadthF = 1 + model.breadth_step * Math.min(Math.max(p.chains.length - 1, 0), model.breadth_max_extra);
-  const implied = Math.max(1, Math.round(p.tvl_usd * multiple * growthF * maturityF * breadthF));
-  return { implied, multiple, peerCount, scope, growthPct, growthF, maturityF, breadthF, age };
+  // Size factor: the market pays a smaller multiple per TVL dollar as protocols grow, so the
+  // peer multiple is centred on the peer set's median TVL and scaled by (TVL/ref)^(b-1).
+  // b=1 reproduces the flat-multiple model; the fit below chooses b from the snapshot itself.
+  const sizeF = clamp(Math.pow(p.tvl_usd / refTvl, model.size_exponent - 1), model.size_min, model.size_max);
+  const base = p.tvl_usd * growthF * maturityF * breadthF * sizeF;
+  const implied = Math.max(1, Math.round(base * multiple));
+  const impliedLow = Math.max(1, Math.min(implied, Math.round(base * q1)));
+  const impliedHigh = Math.max(implied, Math.round(base * q3));
+  return { implied, impliedLow, impliedHigh, multiple, peerCount, scope, growthPct, growthF, maturityF, breadthF, sizeF, refTvl, age };
 }
 
 // ---------------------------------------------------------------- fitting (leave-one-out)
@@ -342,11 +412,15 @@ export function impliedValue(
 // the fitted pair. The grids are small and fixed, the iteration order is fixed, and a tie keeps
 // the earlier pair, so two runs on the same snapshot fit the same weights.
 
-/** The growth weights the fit tries, in order. */
-export const FIT_GROWTH_WEIGHTS = [0, 0.2, 0.4, 0.6, 0.8, 1.0];
+/** The growth weights the fit tries, in order. All positive: seven-day growth is a stated
+ * input of the model, so the fit chooses how much it counts, never whether it counts. */
+export const FIT_GROWTH_WEIGHTS = [0.2, 0.4, 0.6, 0.8, 1.0];
 
 /** The maturity spans the fit tries, in order. */
 export const FIT_MATURITY_SPANS = [0, 0.25, 0.5, 0.75];
+
+/** The size exponents the fit tries, in order; 1.0 is the flat-multiple baseline. */
+export const FIT_SIZE_EXPONENTS = [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 /** How well the fitted model did on the protocols it was allowed to see only as targets. */
 export interface ValidationResult {
@@ -354,6 +428,10 @@ export interface ValidationResult {
   protocols: number;
   growth_weight: number;
   maturity_span: number;
+  size_exponent: number;
+  /** Same fit with the size exponent forced to 1 (flat multiple): the honest baseline. */
+  baseline_error_factor: number;
+  baseline_within_2x_pct: number;
   /** Median absolute log10 error of the fitted weights across the held-out predictions. */
   median_abs_log_error: number;
   /** 10 to the median error: half the predictions land within this factor of the actual cap. */
@@ -367,7 +445,7 @@ export function fitModel(
   snapshot: Snapshot,
   base: ModelConstants = MODEL,
 ): { model: ModelConstants; validation: ValidationResult } {
-  const tokenised = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0);
+  const tokenised = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const perCategory = new Map<string, number>();
   for (const p of tokenised) {
     if (p.category !== null) perCategory.set(p.category, (perCategory.get(p.category) ?? 0) + 1);
@@ -387,6 +465,9 @@ export function fitModel(
         protocols: 0,
         growth_weight: base.growth_weight,
         maturity_span: base.maturity_span,
+        size_exponent: base.size_exponent,
+        baseline_error_factor: 1,
+        baseline_within_2x_pct: 0,
         median_abs_log_error: 0,
         error_factor: 1,
         within_2x_pct: 0,
@@ -397,26 +478,34 @@ export function fitModel(
     p,
     peers: peerTableFrom(tokenised.filter((q) => q.slug !== p.slug), base),
   }));
-  let best: { gw: number; ms: number; med: number; errors: number[] } | null = null;
-  for (const gw of FIT_GROWTH_WEIGHTS) {
-    for (const ms of FIT_MATURITY_SPANS) {
-      const trial: ModelConstants = { ...base, growth_weight: gw, maturity_span: ms };
-      const errors = leftOut.map(({ p, peers }) => {
-        const predicted = impliedValue(p, snapshot.as_of, peers, trial).implied;
-        return Math.abs(Math.log10(predicted / p.mcap_usd!));
-      });
-      const med = median(errors);
-      if (best === null || med < best.med) best = { gw, ms, med, errors };
+  let best: { gw: number; ms: number; b: number; med: number; errors: number[] } | null = null;
+  let baseline: { med: number; errors: number[] } | null = null;
+  for (const b of FIT_SIZE_EXPONENTS) {
+    for (const gw of FIT_GROWTH_WEIGHTS) {
+      for (const ms of FIT_MATURITY_SPANS) {
+        const trial: ModelConstants = { ...base, growth_weight: gw, maturity_span: ms, size_exponent: b };
+        const errors = leftOut.map(({ p, peers }) => {
+          const predicted = impliedValue(p, snapshot.as_of, peers, trial).implied;
+          return Math.abs(Math.log10(predicted / p.mcap_usd!));
+        });
+        const med = median(errors);
+        if (best === null || med < best.med) best = { gw, ms, b, med, errors };
+        if (b === 1 && (baseline === null || med < baseline.med)) baseline = { med, errors };
+      }
     }
   }
   const chosen = best!;
   const within = chosen.errors.filter((e) => e <= Math.log10(2)).length;
+  const baseWithin = baseline!.errors.filter((e) => e <= Math.log10(2)).length;
   return {
-    model: { ...base, growth_weight: chosen.gw, maturity_span: chosen.ms },
+    model: { ...base, growth_weight: chosen.gw, maturity_span: chosen.ms, size_exponent: chosen.b },
     validation: {
       protocols: candidates.length,
       growth_weight: chosen.gw,
       maturity_span: chosen.ms,
+      size_exponent: chosen.b,
+      baseline_error_factor: Math.round(10 ** baseline!.med * 100) / 100,
+      baseline_within_2x_pct: Math.round((baseWithin / baseline!.errors.length) * 1000) / 10,
       median_abs_log_error: round4(chosen.med),
       error_factor: Math.round(10 ** chosen.med * 100) / 100,
       within_2x_pct: Math.round((within / chosen.errors.length) * 1000) / 10,
@@ -553,7 +642,43 @@ function coreActions(p: SnapshotProtocol, chain: string, size: string): [string,
       `Make ${size} of spot trades or payments through ${n} across two separate weeks.`,
     ];
   }
-  // Yield, curators, allocators, aggregators and everything else: deposit-and-hold is the honest play.
+  if (c.includes('curator')) {
+    return [
+      `Deposit ${size} into ${n}'s largest curated vault on ${chain} and keep the vault shares in the farming wallet; note the vault's underlying markets so you can see what your deposit is lent against.`,
+      `Add a second, smaller deposit to a different ${n} vault two weeks later, so the wallet is active across two of its strategies rather than parked in one.`,
+    ];
+  }
+  if (c.includes('allocator') || c.includes('capital')) {
+    return [
+      `Deposit ${size} into ${n}'s main allocation vault on ${chain} and leave the receipt token unstaked in the farming wallet, so the balance is attributable to this wallet alone.`,
+      `Top the ${n} position up by about 25% after two weeks and record the share price both times; allocators reward sustained, growing balances over one-off deposits.`,
+    ];
+  }
+  if (c.includes('cdp') || c.includes('stablecoin') || c.includes('dual-token')) {
+    return [
+      `Mint or buy ${size} of the stablecoin ${n} issues on ${chain} and hold it in the farming wallet rather than on an exchange, where it earns no credit.`,
+      `Put about half of the ${n} stablecoin into its own savings or staking module for at least a month, then withdraw a small part so both directions are on record.`,
+    ];
+  }
+  if (c === 'chain') {
+    return [
+      `Bridge ${size} of ETH or USDC onto ${n} and make your first transactions there: a swap and a deposit into its largest native app.`,
+      `Use two different native apps on ${n} in separate weeks and keep a small gas balance on the chain between visits, so the wallet reads as a resident, not a tourist.`,
+    ];
+  }
+  if (c.includes('liquidity manager') || c.includes('leveraged farming') || c === 'farm') {
+    return [
+      `Deposit ${size} into ${n}'s largest managed liquidity strategy on ${chain} and leave the position token in the farming wallet.`,
+      `Harvest or compound the ${n} strategy's rewards once a month and re-deposit them, so the position compounds on record instead of sitting idle.`,
+    ];
+  }
+  if (c.includes('launchpad') || c.includes('indexes') || c.includes('index')) {
+    return [
+      `Take a ${size} position through ${n} on ${chain} — a launch allocation or index token — and hold it in the farming wallet past the first unlock or rebalance.`,
+      `Take a second, smaller ${n} position in a later launch or rebalance, so participation repeats rather than reading as a single ticket.`,
+    ];
+  }
+  // Yield, aggregators and everything else: deposit-and-hold is the honest play.
   return [
     `Deposit ${size} into ${n}'s main vault or pool on ${chain} and keep the shares in the farming wallet.`,
     `Make one further deposit of about 25% of the first into ${n} two weeks later, so the wallet shows repeat use rather than a single touch.`,
@@ -575,7 +700,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
       ? `Repeat the core action once on ${second}, where ${p.name} also runs, so the wallet is active on two of its chains. Cost: gas on ${second} of $0.05–$3 per transaction. Time: about 15 minutes.`
       : `Repeat the core action on ${chain} once a week on a different day, varying the amount slightly, so the activity reads as use rather than a script. Cost: ${gas} each week. Time: 10 minutes a week.`,
     `Hold the position for ${holdFor(age)} and check in weekly; a position opened and closed inside one week rarely survives a points snapshot. Cost: the ${size} stays committed, no extra fees. Time: 5 minutes a week.`,
-    `Keep a farm log of the wallet, dates, amounts and transaction hashes for ${p.name}, and claim any points or rewards only from links on the protocol's own page — never pay a fee to claim. Cost: nothing. Time: 5 minutes a week.`,
+        `Set your exit rule now and keep a farm log (wallet, dates, amounts, hashes) for ${p.name}: unwind if its TVL falls by a third from the snapshot level or a withdrawal queue appears, and claim any points only from links on the protocol's own page — never pay a fee to claim. Cost: nothing. Time: 5 minutes a week.`,
   ];
   return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
 }
@@ -706,6 +831,20 @@ export function farmVerdict(
 
 // ---------------------------------------------------------------- the board
 
+/** The plan's budget in one object: capital committed, out-of-pocket band, hold, weekly minutes. */
+export function farmBudget(r: { tvl_usd: number; age_days: number | null }): {
+  capital: string; cost_lo: number; cost_hi: number; weeks: number; minutes_per_week: number;
+} {
+  const { lo, hi } = farmCostBand(r.tvl_usd);
+  return {
+    capital: positionFor(r.tvl_usd),
+    cost_lo: lo,
+    cost_hi: hi,
+    weeks: holdWeeks(r.age_days),
+    minutes_per_week: 15,
+  };
+}
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const peers = peerTable(snapshot, model);
@@ -716,6 +855,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
+  // Above-floor finds: pre-token protocols at or above the floor that pass the watchlist's own
+  // product test yet are not on the watchlist (the house rule also drops protocols with a recorded
+  // parent, which the snapshot does not carry). v3 ranked none of them; the floor is a floor,
+  // never a ceiling, so every one is ranked and labelled as its own tier.
+  const aboveFloor = snapshot.protocols.filter(
+    (p) => !chosen.has(p.slug) && isEarlyCandidate(p) && p.tvl_usd >= snapshot.floor_usd,
+  );
+  for (const p of aboveFloor) chosen.set(p.slug, p);
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isEarlyCandidate(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
@@ -742,8 +889,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     symbol: s.p.symbol,
     token_status: 'pre-token',
     watchlist: watch.has(s.p.slug),
+    tier: watch.has(s.p.slug) ? 'watchlist' : s.p.tvl_usd >= snapshot.floor_usd ? 'above-floor' : 'early',
     age_days: s.v.age,
     implied_value_usd: s.v.implied,
+    implied_low_usd: s.v.impliedLow,
+    implied_high_usd: s.v.impliedHigh,
     model: {
       peer_multiple: round4(s.v.multiple),
       peer_count: s.v.peerCount,
@@ -752,6 +902,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_factor: round4(s.v.growthF),
       maturity_factor: round4(s.v.maturityF),
       breadth_factor: round4(s.v.breadthF),
+      size_factor: round4(s.v.sizeF),
+      peer_ref_tvl_usd: Math.round(s.v.refTvl),
     },
     launch_signal: s.sig.score,
     signal_parts: s.sig.parts,
@@ -807,7 +959,8 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
     strong_movers: board.filter((r) => r.change_7d !== null && r.change_7d >= 20).length,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
-    early_size: board.filter((r) => !r.watchlist).length,
+    early_size: board.filter((r) => r.tier === 'early').length,
+    above_floor_size: board.filter((r) => r.tier === 'above-floor').length,
     live_size: live.length,
     rows: board.map((r) => ({
       rank: r.rank,
@@ -820,7 +973,10 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
       listed_at: r.listed_at,
       age_days: r.age_days,
       watchlist: r.watchlist,
+      tier: r.tier,
       implied_value_usd: r.implied_value_usd,
+      implied_low_usd: r.implied_low_usd,
+      implied_high_usd: r.implied_high_usd,
       implied_per_tvl: round4(r.implied_value_usd / r.tvl_usd),
       peer_multiple: r.model.peer_multiple,
       peer_count: r.model.peer_count,
@@ -831,6 +987,9 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
       growth_factor: r.model.growth_factor,
       maturity_factor: r.model.maturity_factor,
       breadth_factor: r.model.breadth_factor,
+      size_factor: r.model.size_factor,
+      peer_ref_tvl_usd: r.model.peer_ref_tvl_usd,
+      farm_budget: farmBudget(r),
       launch_signal: r.launch_signal,
       signal_parts: r.signal_parts,
       farm_verdict: r.farm_verdict,

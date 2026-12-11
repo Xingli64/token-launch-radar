@@ -25,14 +25,17 @@ Node 22 or later, standard library only — no install, no build step. The run w
 The house starter values every protocol at one flat multiple of TVL. This model instead derives the
 multiple from the snapshot's own market evidence:
 
-- For every tokenised protocol in the snapshot, take `mcap_usd / tvl_usd`, winsorised into
-  [0.02, 20]. A pre-token protocol is valued at the **median multiple of its own category** when the
-  category has at least 4 tokenised peers, otherwise at the global median multiple; the result is
-  clamped into [0.05, 5].
-- `implied = TVL x peer multiple x growth factor x maturity factor x breadth factor`, where the
-  growth factor weights the 7-day TVL change (clamped to [-50%, +100%]) at 0.6, the maturity factor
-  rises from 0.75 to 1.25 over four years of tokenless operation (unknown age is neutral at 1.00),
-  and the breadth factor adds 3% per extra chain, up to five.
+- For every tokenised protocol in the snapshot with a positive market cap, take
+  `mcap_usd / tvl_usd`, winsorised into [0.02, 20] (zero/negative caps carry no market signal and
+  are excluded from the peer set). A pre-token protocol is valued at the **median multiple of its
+  own category** when the category has at least 4 tokenised peers, otherwise at the global median;
+  the result is clamped into [0.05, 5]. The peer set's quartile multiples give each row a range.
+- `implied = TVL x peer multiple x growth x maturity x breadth x size factor`. The size factor,
+  `(TVL / peer median TVL)^(b-1)`, discounts the multiple as a protocol outgrows its peers — market
+  cap grows slower than TVL. The growth weight, maturity span and size exponent `b` are fitted
+  inside the program by leave-one-out validation on the snapshot's tokenised protocols
+  (fitted: growth 0.2, maturity span 0.25, b = 0.5; median held-out error x/3.27, 26.4% within 2x,
+  against x/4.03 and 22.0% for the flat-multiple baseline fitted the same way).
 
 Every constant is in `lib/model.ts` and restated in the dashboard's methodology section, so any row
 can be recomputed from the snapshot alone. The model is a pure function of the snapshot's fields —
@@ -40,10 +43,11 @@ no protocol is ever special-cased by name.
 
 ## The board
 
-All 40 watchlist protocols, plus the 160 highest-TVL pre-token protocols below the $50M floor that
-pass the watchlist's own product test (not versioned, not a wrapped/staked/bridged product of a
-trading token, not an exchange listing): 200 ranked rows, each with a six-step farm plan whose steps
-carry a cost and a time estimate. Protocols whose token already trades are never ranked; the
+All 40 watchlist protocols; every pre-token protocol above the $50M floor that passes the
+watchlist's own product test yet is omitted by the house rule (20 above-floor finds, labelled as
+their own tier); plus the pre-token protocols below the floor passing the same test (138 early):
+198 ranked rows, each with a six-step farm plan whose steps carry a cost and a time estimate, a
+budget summary, and a peer-quartile value range. Protocols whose token already trades are never ranked; the
 dashboard shows the top 24 separately, at the market's own values, as the peer evidence.
 
 ## Layout
@@ -52,7 +56,7 @@ dashboard shows the top 24 separately, at the market's own values, as the peer e
 - `lib/model.ts` — the peer-multiple model, the board builder, the farm playbooks.
 - `dashboard/` — the static page (index.html, app.css, app.js): sortable, filterable, with a
   per-protocol detail view showing the model's factor breakdown and the farm plan.
-- `screenshots/` — the board, a detail view, and a filtered view, rendered from the output page.
+- `screenshots/` — the board, a detail view, a filtered view and the methodology, rendered from the output page.
 - `vendor/makefun-board.ts` — make.fun's dossier library, vendored unchanged.
 
 ## License

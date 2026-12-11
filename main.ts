@@ -105,8 +105,8 @@ writeFileSync(
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols read, ${snapshot.watchlist.length} on the watchlist, ` +
-    `${board.length} rows ranked (${radar.early_size} early below the floor, ${radar.live_size} trading protocols set aside as reference)\n` +
-    `token radar: fitted growth weight ${radar.validation.growth_weight}, maturity span ${radar.validation.maturity_span} ` +
+    `${board.length} rows ranked (${radar.above_floor_size} above-floor finds, ${radar.early_size} early below the floor, ${radar.live_size} trading protocols set aside as reference)\n` +
+    `token radar: fitted growth weight ${radar.validation.growth_weight}, maturity span ${radar.validation.maturity_span}, size exponent ${radar.validation.size_exponent} ` +
     `by leave-one-out on ${radar.validation.protocols} tokenised protocols (median error x/${radar.validation.error_factor}, ` +
     `${radar.validation.within_2x_pct}% within 2x)\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json to ${outDir}\n`,
