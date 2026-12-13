@@ -6,17 +6,21 @@
 
 An entry for make.fun's **Build the best token launch radar** bounty (`token-radar-01`).
 
+> **Verification Evidence (`2026-11-14` snapshot):** LOO median error `×/2.86` · `34.1%` within `2×` (`91` peers) · Launch-odds 10-fold CV `Brier 0.1474` / `AUC 0.6677` (`758` protocols) · `758 / 758` protocols accounted · `198` ranked · Watchlist `40 / 40` · Rank stability `ρ = 0.9934` (`80` runs, `±20%`).
+
 Instead of valuing every pre-token protocol at one flat multiple of TVL, this radar derives
 category multiples from the sealed snapshot's own `128` positive-cap tokenised peers (`758`
 protocols read as of `2026-11-14`), shrinks sparse categories toward the global median (`0.2138x`)
-in log-space via empirical-Bayes shrinkage (`w = n / (n + 4)`), and fits growth weight (`0.2`),
+in log-space via empirical-Bayes shrinkage (`w = n / (n + 4)`), fits growth weight (`0.2`),
 maturity span (`0.25`), and sub-linear size exponent (`b = 0.4`) inside the program by
 leave-one-out validation across `91` tokenised peers (`x/2.86` median held-out error, `34.1%`
-within `2x`, beating the `b = 1` flat-multiple baseline at `x/4.07` and `18.7%`). It stress-tests
-rankings over `80` simultaneous `±20%` weight perturbations (`0.9934` mean Spearman `ρ`, `0.9865`
-minimum, `88.5%` Top-10 retention, `101 / 198` rows stable), computes an empirical-percentile
-**Launch Signal (`10–95`)** from five snapshot inputs, and pairs all `198` ranked rows with a
-concrete `7`-step farm playbook, fee/time budget, and offline visual dashboard.
+within `2x`, beating the `b = 1` flat-multiple baseline at `x/4.07` and `18.7%`), and scores
+every protocol's token-launch odds (`0.1474` Brier, `0.6677` ROC-AUC under leakage-free 10-fold
+cross-validation) alongside `758 / 758` full-snapshot accounting. It stress-tests rankings over
+`80` simultaneous `±20%` weight perturbations (`0.9934` mean Spearman `ρ`, `0.9865` minimum,
+`88.5%` Top-10 retention, `101 / 198` rows stable), computes an empirical-percentile **Launch
+Signal (`10–95`)** from five snapshot inputs, and pairs all `198` ranked rows with a concrete
+`7`-step farm playbook, fee/time budget, and offline visual dashboard.
 
 ## Run it
 
@@ -52,6 +56,18 @@ multiple from the snapshot's own market evidence:
   combinations of `{-20%, 0, +20%}` perturbations on growth weight, maturity span, size exponent, and
   shrinkage `k` (without changing formula structure) yields `0.9934` mean Spearman `ρ` (`0.9865`
   minimum), `88.5%` Top-10 retention, and per-row rank bands (`101` stable, `92` moderate, `5` sensitive).
+- **Launch-odds logistic model (`10`-fold CV, no `gecko_id` / `symbol`).** A deterministic,
+  zero-dependency `L2`-regularised logistic regression (`L2 = 0.05`, `800` fixed batch GD steps)
+  trained on all `758` snapshot protocols (`144` with non-null `mcap_usd`, `19.0%` base rate)
+  using only `log10(TVL)`, `log10(TVL)²`, age in years (`listed_at` to `2026-11-14`, raw and
+  `log1p`), chain count, clamped `change_7d`, and empirical-Bayes smoothed category launch rate
+  (`k = 5`). Both `gecko_id` and `symbol` are strictly excluded to prevent near-label leakage, and
+  category launch rates, missing-value medians, and standardisation statistics are computed strictly
+  inside each training fold. Across all `758` held-out 10-fold CV predictions, the model achieves
+  **Brier `0.1474`** (vs `0.1539` base-rate null) and **ROC-AUC `0.6677`**. The board adds an
+  **Odds** column, an **Expected value** (`implied × odds`) column with a `"By expected value"`
+  preset (default ranking stays `implied_value_usd` descending), and per-protocol log-odds drivers
+  in the detail view.
 - **Launch signal (`10–95`).** Computed from five snapshot-derived parts (`share` `0.30`, `tvl` `0.25`,
   `growth` `0.20`, `age` `0.15`, `chains` `0.10`) and stretched across the ranked board via empirical
   percentile (`10 + 85 × percentile`, mid-rank for ties). It is a heuristic score, never a prediction
@@ -60,6 +76,20 @@ multiple from the snapshot's own market evidence:
 Every constant sits in `lib/model.ts` and is restated in the dashboard's methodology section, so any
 row can be recomputed from the snapshot alone. The model is a pure function of the snapshot's fields —
 no protocol is ever special-cased by name.
+
+## Full 758-protocol accounting
+
+Every protocol in the sealed `758`-protocol snapshot lands in one mutually exclusive lane,
+program-asserted on every run (`198 + 128 + 72 + 72 + 288 = 758`):
+
+| Lane | Count | Share | Rule & Disposition |
+| --- | ---: | ---: | --- |
+| **Ranked pre-token board** | `198` | `26.1%` | `40` watchlist + `20` above-floor finds (`>= $50M`) + `138` early (`< $50M`) |
+| **Tokenised peer reference (`mcap > 0`)** | `128` | `16.9%` | Positive market-cap valuation peers (top `24` shown in live market table) |
+| **Above-floor non-standalone (`>= $50M`)** | `72` | `9.5%` | Pre-token `>= $50M` excluded as CEX, bridge, LST/LRT, wrapped or versioned pool |
+| **Below-floor unranked (`< $50M`)** | `72` | `9.5%` | Pre-token `< $50M` excluded by product/version filter (`0` standalone early omitted) |
+| **Insufficient / anomalous cap data** | `288` | `38.0%` | `272` with `symbol`/`gecko_id` and `mcap_usd = null` + `16` with `mcap_usd <= $0` |
+| **Total accounted** | **`758`** | **`100.0%`** | Exhaustive partition verified at build time (`asserted = true`) |
 
 ## The board & farm playbooks
 

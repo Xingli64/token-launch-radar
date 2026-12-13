@@ -109,5 +109,7 @@ process.stdout.write(
     `token radar: fitted growth weight ${radar.validation.growth_weight}, maturity span ${radar.validation.maturity_span}, size exponent ${radar.validation.size_exponent} ` +
     `by leave-one-out on ${radar.validation.protocols} tokenised protocols (median error x/${radar.validation.error_factor}, ` +
     `${radar.validation.within_2x_pct}% within 2x)\n` +
+    `token radar: launch odds ${radar.odds_model.folds}-fold CV on ${radar.odds_model.total} protocols: Brier ${radar.odds_model.brier.toFixed(4)}, AUC ${radar.odds_model.auc.toFixed(4)}\n` +
+    `token radar: ${radar.accounting.total}/${snapshot.protocols.length} protocols accounted across ${radar.accounting.lanes.length} lanes (asserted=${radar.accounting.asserted})\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json to ${outDir}\n`,
 );

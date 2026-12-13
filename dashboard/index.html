@@ -18,6 +18,8 @@
   <dl class="stats" id="stats"></dl>
 </header>
 
+<section class="evbar" id="evidence" aria-label="Verification evidence"></section>
+
 <section class="strip" id="strip" aria-label="Board telemetry and integrity"></section>
 
 <section class="spotlight" id="spotlight" aria-label="Top 10 launch spotlight"></section>
@@ -39,6 +41,7 @@
 </nav>
 <div class="presets" id="presets" role="group" aria-label="Board presets">
   <button data-preset="all" class="on">All ranked</button>
+  <button data-preset="ev">By expected value</button>
   <button data-preset="watchlist">Watchlist 40</button>
   <button data-preset="above-floor">Above-floor finds</button>
   <button data-preset="early">Early, below floor</button>
@@ -61,6 +64,8 @@
           <th data-key="tvl_usd" class="num sortable">TVL</th>
           <th data-key="change_7d" class="num sortable">7d change</th>
           <th data-key="implied_value_usd" class="num sortable">Implied (range)</th>
+          <th data-key="launch_odds" class="num sortable">Odds</th>
+          <th data-key="expected_value_usd" class="num sortable">Exp. value</th>
           <th data-key="implied_per_tvl" class="num sortable">Impl/TVL</th>
           <th data-key="launch_signal" class="num sortable">Signal</th>
           <th>Chains</th>
@@ -83,6 +88,8 @@
       <tbody id="liverows"></tbody>
     </table>
   </section>
+
+  <section aria-labelledby="acct-title" class="acct" id="accounting"></section>
 
   <section aria-label="Methodology" class="method" id="method"></section>
 </main>
