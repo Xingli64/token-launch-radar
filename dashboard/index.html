@@ -12,13 +12,15 @@
     <span class="blip" aria-hidden="true"></span>
     <div>
       <h1>Token Launch Radar</h1>
-      <p class="tagline">Pre-token protocols ranked by an implied token value from the market's own peer multiples — size-aware, fitted and backtested on the snapshot itself.</p>
+      <p class="tagline">Pre-token protocols ranked by peer-multiple implied token value — empirical-Bayes shrunk, size-aware, leave-one-out fitted, and stress-tested on the sealed snapshot.</p>
     </div>
   </div>
   <dl class="stats" id="stats"></dl>
 </header>
 
-<section class="strip" id="strip" aria-label="Board signals and integrity"></section>
+<section class="strip" id="strip" aria-label="Board telemetry and integrity"></section>
+
+<section class="spotlight" id="spotlight" aria-label="Top 10 launch spotlight"></section>
 
 <nav class="controls" aria-label="Board controls">
   <label class="ctl grow">Search
@@ -40,12 +42,16 @@
   <button data-preset="watchlist">Watchlist 40</button>
   <button data-preset="above-floor">Above-floor finds</button>
   <button data-preset="early">Early, below floor</button>
-  <button data-preset="farm-first">Farm first, by launch signal</button>
+  <button data-preset="farm-first">Farm first, by signal</button>
   <button data-preset="movers">Strong movers, 7d</button>
 </div>
 
+<div class="legendbar" id="legend" aria-label="Category, confidence and stability legend"></div>
+
 <main>
-  <section aria-label="Ranked board">
+  <section id="detail" aria-label="Protocol detail" hidden></section>
+
+  <section aria-label="Ranked board" class="boardwrap">
     <table id="board">
       <thead>
         <tr>
@@ -64,8 +70,6 @@
     </table>
     <p class="empty" id="empty" hidden>No protocol matches the current filters.</p>
   </section>
-
-  <section id="detail" aria-label="Protocol detail" hidden></section>
 
   <section aria-label="Already trading" class="live">
     <h2>Already trading — market reference, not ranked</h2>

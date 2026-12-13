@@ -105,7 +105,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, shown on the dashboard next to the formula. */
-export const MODEL_VERSION = 'peer-multiple-4 (shrunk, v5)';
+export const MODEL_VERSION = 'peer-multiple-4 (shrunk, v6)';
 
 /** How many early (below-floor) pre-token protocols join the 40 watchlist rows: 200 rows in all. */
 export const EARLY_ROWS = 160;
@@ -205,16 +205,27 @@ export interface RadarRow {
   breadth_factor: number;
   size_factor: number;
   peer_ref_tvl_usd: number;
-  /** Farm budget summary derived from the plan's own tiers, with capital tiers and opportunity cost. */
+  /** Best and worst rank under the 80 weight perturbations of rankStability, and its label. */
+  stability: RowStability;
+  /** Farm budget: the sums of the plan's own steps, with capital tiers and opportunity cost. */
   farm_budget: {
     capital: string;
     cost_lo: number;
     cost_hi: number;
+    cost_tier: string;
     weeks: number;
+    setup_minutes: number;
     minutes_per_week: number;
+    total_hours: number;
     small_tier: string;
     mid_tier: string;
     opportunity_cost: string;
+  };
+  /** The structured plan: board.json's farm_steps, split into action / cost / tier / time. */
+  farm_plan: {
+    steps: { kind: string; action: string; cost: string; time: string; tier: CostTier; minutes: number; weekly: boolean }[];
+    eligibility: string[];
+    risks: string[];
   };
   launch_signal: number;
   signal_parts: { share: number; tvl: number; growth: number; age: number; chains: number };
@@ -254,6 +265,10 @@ export interface RadarData {
   model_version: string;
   /** The leave-one-out fit behind the model's two free weights, stated in the methodology. */
   validation: ValidationResult;
+  /** Rank stability of the whole board under weight perturbation (rankStability). */
+  robustness: Robustness;
+  verdict_ratios: { first: number; warm: number; light: number };
+  baseline_yield: number;
   /** The launch signal's weights and its disclaimer, restated wherever the signal is explained. */
   signal_weights: { share: number; tvl: number; growth: number; age: number; chains: number };
   signal_disclaimer: string;
@@ -623,37 +638,50 @@ export function isEarlyCandidate(p: SnapshotProtocol): boolean {
 // of a sensible position, and its age for how long a position should be held to count. Each step is
 // one string carrying the action, its cost and its time, inside the gate's 20..600 characters.
 
-/** A rough one-way gas band for working on a chain, in the words a farmer budgets with. */
-function gasBand(chain: string): string {
+/** A rough per-transaction fee range on a chain, in dollars: what a farmer budgets gas with. */
+function gasRange(chain: string): [number, number] {
   switch (chain) {
     case 'Ethereum':
-      return 'gas $4–$12 per transaction at typical weekend rates';
+      return [4, 12];
     case 'Bitcoin':
-      return 'fees $1–$5 per transaction';
+      return [1, 5];
     case 'Solana':
-      return 'fees under $0.05 per transaction';
+      return [0.01, 0.05];
     case 'Tron':
-      return 'fees $0.50–$2 per transaction';
+      return [0.5, 2];
     default:
-      return 'gas $0.05–$0.60 per transaction on this chain';
+      return [0.05, 0.6];
   }
 }
 
-/** The size of a sensible farming position, scaled to the protocol's own TVL. */
-function positionFor(tvl: number): string {
-  if (tvl >= 1_000_000_000) return '$1,000–$2,500';
-  if (tvl >= 250_000_000) return '$500–$1,000';
-  if (tvl >= 50_000_000) return '$250–$500';
-  if (tvl >= 10_000_000) return '$100–$250';
-  return '$50–$100';
+/** A dollar fee the way a budget line prints it: $0.05, $3, $120. */
+function fee(v: number): string {
+  return v < 1 ? `$${v.toFixed(2)}` : `$${Math.round(v)}`;
 }
 
-/** How long to hold so the activity spans more than one weekly snapshot, from the protocol's age. */
-function holdFor(age: number | null): string {
-  if (age === null) return 'at least 6 weeks';
-  if (age < 180) return 'at least 8 weeks';
-  if (age < 540) return 'at least 6 weeks';
-  return 'at least 4 weeks';
+/** The per-transaction gas band of a chain, in words. */
+function gasBand(chain: string): string {
+  const [lo, hi] = gasRange(chain);
+  return `gas ${fee(lo)}–${fee(hi)} per transaction on ${chain}`;
+}
+
+/** Whole dollars with thousands separators, locale-free so every run prints the same bytes. */
+function comma(n: number): string {
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/** The size of a sensible farming position, scaled to the protocol's own TVL. */
+function positionRange(tvl: number): [number, number] {
+  if (tvl >= 1_000_000_000) return [1000, 2500];
+  if (tvl >= 250_000_000) return [500, 1000];
+  if (tvl >= 50_000_000) return [250, 500];
+  if (tvl >= 10_000_000) return [100, 250];
+  return [50, 100];
+}
+
+function positionFor(tvl: number): string {
+  const [lo, hi] = positionRange(tvl);
+  return `$${comma(lo)}–$${comma(hi)}`;
 }
 
 /** The two core actions of a category's playbook, written for one named protocol on one chain. */
@@ -757,24 +785,165 @@ function coreActions(p: SnapshotProtocol, chain: string, size: string): [string,
   ];
 }
 
-/** One protocol's farm plan: six concrete steps with costs and times, from its own record only. */
-export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
+// v6: every step is structured — the action, its fee estimate (transactions x the chain's gas band,
+// plus swap/bridge spread on the working capital), a cost tier, and minutes — so the plan's totals
+// are sums of its own steps. Eligibility and risk notes are read off the same record: chains, age,
+// seven-day change, TVL, the category's tokenised share and the valuation's own confidence. No
+// campaign, date or points rule outside the snapshot is ever named.
+
+/** A step's or a plan's cost tier, by its upper fee estimate. */
+export type CostTier = 'none' | 'low' | 'medium' | 'high';
+
+/** One structured farm step; board.json carries it as `${action} Cost: ${cost}. Time: ${time}.` */
+export interface FarmStep {
+  kind: string;
+  action: string;
+  cost: string;
+  time: string;
+  tier: CostTier;
+  fee_lo: number;
+  fee_hi: number;
+  minutes: number;
+  weekly: boolean;
+}
+
+/** One protocol's whole plan: steps, fee and time totals, capital, eligibility and risk notes. */
+export interface FarmPlan {
+  steps: FarmStep[];
+  fee_lo: number;
+  fee_hi: number;
+  cost_tier: Exclude<CostTier, 'none'>;
+  capital: string;
+  capital_lo: number;
+  capital_hi: number;
+  weeks: number;
+  setup_minutes: number;
+  weekly_minutes: number;
+  total_hours: number;
+  eligibility: string[];
+  risks: string[];
+}
+
+/** Step tier by upper fee: none, low (<= $5), medium (<= $40), high. */
+function stepTier(hi: number): CostTier {
+  return hi <= 0 ? 'none' : hi <= 5 ? 'low' : hi <= 40 ? 'medium' : 'high';
+}
+
+/** Plan tier by upper total fees: low (<= $25), medium (<= $150), high. */
+function planTier(hi: number): Exclude<CostTier, 'none'> {
+  return hi <= 25 ? 'low' : hi <= 150 ? 'medium' : 'high';
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+const pctOf = (v: number): string => (v < 0.1 ? 'under 0.1' : v < 10 ? v.toFixed(1) : String(Math.round(v)));
+
+/** What the snapshot says about qualifying for, and the risks of, farming one protocol. */
+export function farmNotes(
+  p: SnapshotProtocol,
+  age: number | null,
+  ctx: { confidence: PeerConfidence; low: number; high: number; share: number; weeks: number; capitalHi: number },
+): { eligibility: string[]; risks: string[] } {
+  const chain = p.chains[0] ?? 'its main chain';
+  const cat = p.category ?? 'uncategorised';
+  const sharePct = Math.round(ctx.share * 100);
+  const elig: string[] = [];
+  if (isInstitutionalCurator(p.category)) {
+    elig.push('Retail entry is through the vaults it curates on third-party venues, not a direct deposit: a vault position held in your own wallet is what can be on record.');
+  }
+  if (p.chains.length >= 2) {
+    const more = p.chains.length > 2 ? ` and ${p.chains.length - 2} more` : '';
+    elig.push(`Deployed on ${p.chains.length} chains (${p.chains[0]}, ${p.chains[1]}${more}): use one wallet on at least two of them so its history shows breadth, not one touch.`);
+  } else {
+    elig.push(`Single-chain on ${chain}: the whole record has to be built there, so run every step from the same wallet.`);
+  }
+  if (age === null) elig.push(`No first-tracked date in the snapshot: hold the full ${ctx.weeks} weeks rather than guessing how close a launch is.`);
+  else if (age < 180) elig.push(`Tracked for only ${age} days: a wallet with a full ${ctx.weeks}-week history this early is the strongest position the plan can build.`);
+  else if (age >= 1095) elig.push(`Running ${(age / 365.25).toFixed(1)} years with no token: age gives no timing signal, so keep a low-intensity position going rather than a burst.`);
+  if (ctx.share >= 0.5) elig.push(`${sharePct}% of ${cat} protocols in the snapshot already record a token: the category has launch precedent.`);
+  else if (ctx.share < 0.2) elig.push(`Only ${sharePct}% of ${cat} protocols in the snapshot record a token: launches are rarer here, so treat any reward as optional upside.`);
+  if (p.tvl_usd < 10_000_000) elig.push(`Keep the position under 0.1% of its ${usd(p.tvl_usd)} TVL (${usd(p.tvl_usd * 0.001)}) so one wallet never dominates a small pool.`);
+
+  const risks: string[] = [];
+  const ch = p.change_7d;
+  if (ch === null) risks.push('No seven-day change reported: the liquidity trend is unknown, so start at the small tier.');
+  else if (ch <= -15) risks.push(`TVL fell ${Math.abs(ch).toFixed(1)}% in the seven days to the snapshot: wait for a flat week before funding and start at the small tier.`);
+  else if (ch >= 40) risks.push(`TVL rose ${ch.toFixed(1)}% in seven days: inflows that fast can reverse, so scale in over two sessions rather than one deposit.`);
+  if (ctx.confidence === 'fallback') risks.push('Valued at the global fallback multiple (too few tokenised category peers): its implied value is among the least certain on the board.');
+  const spread = ctx.high / Math.max(1, ctx.low);
+  if (spread >= 3) risks.push(`Peer range spans ${spread.toFixed(1)}x (${usd(ctx.low)} to ${usd(ctx.high)}): read the implied value as a band, not a point.`);
+  if (age !== null && age < 180) risks.push(`Short track record (${age} days): contract risk is least tested, so keep size at the small tier until it passes six months.`);
+  const [gLo] = gasRange(chain);
+  if (gLo >= 1) risks.push(`${chain} fees (${gasBand(chain)}) make small positions expensive: batch steps into fewer, larger transactions.`);
+  if (p.tvl_usd < 10_000_000) risks.push(`Small pool (${usd(p.tvl_usd)} TVL): exits can move the price, so check withdrawal liquidity before sizing up.`);
+  risks.push(`Contract and withdrawal-queue risk apply to every deposit: commit only capital you can leave locked for ${ctx.weeks} weeks.`);
+  return { eligibility: elig.slice(0, 3), risks: risks.slice(0, 3) };
+}
+
+/** One protocol's farm plan: seven structured steps with fees, tiers and minutes, from its own record only. */
+export function farmPlan(
+  p: SnapshotProtocol,
+  age: number | null,
+  ctx: { confidence: PeerConfidence; low: number; high: number; share: number },
+): FarmPlan {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'its main chain';
   const second = p.chains.length > 1 ? p.chains[1]! : null;
+  const [capLo, capHi] = positionRange(p.tvl_usd);
   const size = positionFor(p.tvl_usd);
-  const gas = gasBand(chain);
+  const weeks = holdWeeks(age);
+  const gas = gasRange(chain);
   const [first, second2] = coreActions(p, chain, size);
-  const steps = [
-    `Set up a fresh wallet for ${p.name} alone, fund it on ${chain} with the position size plus a gas buffer, and keep the seed phrase offline. Cost: ${gas}. Time: about 15 minutes.`,
-    `${first} Cost: ${gas}, plus the ${size} of working capital. Time: about 20 minutes per session.`,
-    `${second2} Cost: ${gas}. Time: about 15 minutes.`,
+  const notes = farmNotes(p, age, { ...ctx, weeks, capitalHi: capHi });
+  const step = (
+    kind: string, action: string, tx: [number, number], g: [number, number], extra: [number, number],
+    note: string, minutes: number, time: string, weekly: boolean, txWhy = '',
+  ): FarmStep => {
+    const lo = round2(tx[0] * g[0] + extra[0]);
+    const hi = round2(tx[1] * g[1] + extra[1]);
+    const cost = hi <= 0
+      ? note
+      : `about ${fee(lo)}–${fee(hi)} (${tx[0]}–${tx[1]} transactions${txWhy} at ${fee(g[0])}–${fee(g[1])} each${extra[1] > 0 ? ', plus swap/bridge spread' : ''})${note ? `, ${note}` : ''}`;
+    return { kind, action, cost, time, tier: stepTier(hi), fee_lo: lo, fee_hi: hi, minutes, weekly };
+  };
+  const chText = p.change_7d === null ? '7d TVL change unreported' : `7d TVL ${p.change_7d >= 0 ? '+' : ''}${p.change_7d.toFixed(1)}%`;
+  const check = `Verify ${p.name}'s live contracts against its snapshot footprint (${usd(p.tvl_usd)} TVL across ${Math.max(1, p.chains.length)} chain${p.chains.length === 1 ? '' : 's'}, ${chText}) and check withdrawal terms on ${chain} before committing ${size}.`;
+  const steps: FarmStep[] = [
+    step('check', check.length > 470 ? `${check.slice(0, 467)}...` : check, [0, 0], gas, [0, 0], 'nothing', 10, 'about 10 minutes, once', false),
+    step('setup', `Set up a fresh wallet for ${p.name} alone, fund it on ${chain} with the position size plus a gas buffer, and keep the seed phrase offline.`, [1, 2], gas, [0, 0], '', 15, 'about 15 minutes, once', false),
+    step('core', first, [3, 6], gas, [round2(capLo * 0.001), round2(capHi * 0.003)], `plus the ${size} of working capital`, 60, 'about 20 minutes a session, 3 sessions', false),
+    step('repeat', second2, [2, 3], gas, [0, 0], '', 15, 'about 15 minutes, once', false),
     second !== null
-      ? `Repeat the core action once on ${second}, where ${p.name} also runs, so the wallet is active on two of its chains. Cost: gas on ${second} of $0.05–$3 per transaction. Time: about 15 minutes.`
-      : `Repeat the core action on ${chain} once a week on a different day, varying the amount slightly, so the activity reads as use rather than a script. Cost: ${gas} each week. Time: 10 minutes a week.`,
-    `Hold the position for ${holdFor(age)} and check in weekly; a position opened and closed inside one week rarely survives a points snapshot. Cost: the ${size} stays committed, no extra fees. Time: 5 minutes a week.`,
-        `Set your exit rule now and keep a farm log (wallet, dates, amounts, hashes) for ${p.name}: unwind if its TVL falls by a third from the snapshot level or a withdrawal queue appears, and claim any points only from links on the protocol's own page — never pay a fee to claim. Cost: nothing. Time: 5 minutes a week.`,
+      ? step('breadth', `Repeat the core action once on ${second}, where ${p.name} also runs, so the wallet is active on two of its chains.`, [2, 3], gasRange(second), [0, 0], '', 20, 'about 20 minutes, once', false, ` on ${second}`)
+      : step('breadth', `Repeat the core action on ${chain} once a week on a different day, varying the amount slightly, so the activity reads as use rather than a script.`, [weeks, 2 * weeks], gas, [0, 0], '', 10, '10 minutes a week', true, ` over ${weeks} weeks`),
+    step('hold', `Hold the position for at least ${weeks} weeks and check in weekly; a position opened and closed inside one week rarely counts for anything.`, [0, 0], gas, [0, 0], `no fees; the ${size} stays committed`, 5, '5 minutes a week', true),
+    step('exit', `Set your exit rule now and keep a farm log (wallet, dates, amounts, hashes) for ${p.name}: unwind if its TVL falls by a third from the snapshot level or a withdrawal queue appears, and claim only from links on the protocol's own page — never pay a fee to claim.`, [1, 2], gas, [0, 0], 'for the final unwind', 5, '5 minutes a week', true),
   ];
-  return steps.map((s) => (s.length > 600 ? `${s.slice(0, 596)}...` : s));
+  const feeLo = round2(steps.reduce((s, x) => s + x.fee_lo, 0));
+  const feeHi = round2(steps.reduce((s, x) => s + x.fee_hi, 0));
+  const setup = steps.filter((s) => !s.weekly).reduce((s, x) => s + x.minutes, 0);
+  const weekly = steps.filter((s) => s.weekly).reduce((s, x) => s + x.minutes, 0);
+  return {
+    steps,
+    fee_lo: feeLo,
+    fee_hi: feeHi,
+    cost_tier: planTier(feeHi),
+    capital: size,
+    capital_lo: capLo,
+    capital_hi: capHi,
+    weeks,
+    setup_minutes: setup,
+    weekly_minutes: weekly,
+    total_hours: Math.round(((setup + weekly * weeks) / 60) * 10) / 10,
+    eligibility: notes.eligibility,
+    risks: notes.risks,
+  };
+}
+
+/** A plan's steps as board.json carries them: one string each, inside the gate's 20..600 characters. */
+export function farmSteps(plan: FarmPlan): string[] {
+  return plan.steps.map((s) => {
+    const t = `${s.action} Cost: ${s.cost}. Time: ${s.time}.`;
+    return t.length > 600 ? `${t.slice(0, 596)}...` : t;
+  });
 }
 
 // ---------------------------------------------------------------- launch signal
@@ -874,8 +1043,8 @@ export function stretchLaunchSignals(raws: number[]): number[] {
 // ---------------------------------------------------------------- farm verdict
 //
 // One line per row: what farming it costs, set against what the model says a launch could be
-// worth. The cost band follows the same TVL tiers as the farm plan's position sizes — a bigger
-// protocol takes more transactions to farm credibly — and the weeks are the plan's hold window.
+// worth. v6: the cost is the plan's own total — the sum of its steps' fee estimates plus the
+// opportunity cost of the working capital over the hold — so verdict, budget and steps agree.
 
 /** Whole dollars the way the dashboard shortens them: $4.2M, $950K, $800. */
 function usd(v: number): string {
@@ -885,16 +1054,7 @@ function usd(v: number): string {
   return `$${Math.round(v)}`;
 }
 
-/** The out-of-pocket cost band of farming a protocol of this TVL: gas and incidentals over the plan. */
-function farmCostBand(tvl: number): { lo: number; hi: number } {
-  if (tvl >= 1_000_000_000) return { lo: 150, hi: 300 };
-  if (tvl >= 250_000_000) return { lo: 90, hi: 180 };
-  if (tvl >= 50_000_000) return { lo: 60, hi: 120 };
-  if (tvl >= 10_000_000) return { lo: 35, hi: 80 };
-  return { lo: 20, hi: 50 };
-}
-
-/** The plan's hold window in weeks, mirroring holdFor's age bands. */
+/** The plan's hold window in weeks, from the protocol's age: newer protocols need a longer record. */
 function holdWeeks(age: number | null): number {
   if (age === null) return 6;
   if (age < 180) return 8;
@@ -908,76 +1068,66 @@ function isInstitutionalCurator(category: string | null): boolean {
   return c.includes('curator') || c.includes('allocator');
 }
 
+/** The baseline yield the locked working capital forgoes, a stated assumption of the budget. */
+export const BASELINE_YIELD = 0.045;
+
+/** Implied value per dollar of plan cost at which each verdict level starts. */
+export const VERDICT_RATIOS = { first: 750_000, warm: 200_000, light: 50_000 };
+
+/** A plan's all-in cost band: its fee totals plus the capital's forgone baseline yield over the hold. */
+function planCost(plan: FarmPlan): { lo: number; hi: number } {
+  const opp = (cap: number): number => (cap * BASELINE_YIELD * plan.weeks) / 52;
+  return { lo: plan.fee_lo + opp(plan.capital_lo), hi: plan.fee_hi + opp(plan.capital_hi) };
+}
+
 /** A row's farm verdict: its level, and the one-line string the detail view prints over the plan. */
-export function farmVerdict(
-  p: SnapshotProtocol,
-  age: number | null,
-  implied: number,
-): { level: string; text: string } {
-  const { lo, hi } = farmCostBand(p.tvl_usd);
-  const weeks = holdWeeks(age);
-  const ratio = implied / ((lo + hi) / 2);
-  const tail = `about $${lo}\u2013$${hi} of costs over ${weeks} weeks against a ${usd(implied)} implied launch value`;
+export function farmVerdict(p: SnapshotProtocol, plan: FarmPlan, implied: number): { level: string; text: string } {
+  const { lo, hi } = planCost(plan);
+  const ratio = implied / Math.max(1, (lo + hi) / 2);
+  const tail = `about ${fee(lo)}\u2013${fee(hi)} all-in (fees plus forgone yield) and ~${plan.total_hours}h over ${plan.weeks} weeks against a ${usd(implied)} implied launch value`;
   const inst = isInstitutionalCurator(p.category)
     ? ' Institutional model: retail entry is via its managed vaults, not a direct protocol deposit.'
     : '';
-  if (ratio >= 100_000) return { level: 'first', text: `Farm first: ${tail}.${inst}` };
-  if (ratio >= 30_000) return { level: 'warm', text: `Cheap to keep warm: ${tail}.${inst}` };
-  if (ratio >= 7_500) return { level: 'light', text: `Worth a light touch: ${tail}.${inst}` };
+  if (ratio >= VERDICT_RATIOS.first) return { level: 'first', text: `Farm first: ${tail}.${inst}` };
+  if (ratio >= VERDICT_RATIOS.warm) return { level: 'warm', text: `Cheap to keep warm: ${tail}.${inst}` };
+  if (ratio >= VERDICT_RATIOS.light) return { level: 'light', text: `Worth a light touch: ${tail}.${inst}` };
   return { level: 'pricey', text: `Expensive for its size \u2014 light touch only: ${tail}.${inst}` };
 }
 
-// ---------------------------------------------------------------- the board
-
-/** The plan's budget in one object: capital committed, out-of-pocket band, hold, weekly minutes, capital tiers, and opportunity cost. */
-export function farmBudget(r: {
-  tvl_usd: number;
-  age_days: number | null;
-  chains: string[];
-  category: string | null;
-}): {
-  capital: string;
-  cost_lo: number;
-  cost_hi: number;
-  weeks: number;
-  minutes_per_week: number;
-  small_tier: string;
-  mid_tier: string;
-  opportunity_cost: string;
-} {
-  const { lo, hi } = farmCostBand(r.tvl_usd);
-  const weeks = holdWeeks(r.age_days);
+/** The plan's budget in one object: capital committed, fee band, hold, weekly minutes, capital tiers, and opportunity cost. */
+export function farmBudget(r: { chains: string[]; category: string | null }, plan: FarmPlan): RadarRow['farm_budget'] {
+  const lo = plan.fee_lo;
+  const hi = plan.fee_hi;
+  const weeks = plan.weeks;
   const primary = r.chains.length > 0 ? r.chains[0]! : 'its main chain';
   const altChain = r.chains.length > 1 ? r.chains[1]! : null;
-  const highGas = primary === 'Ethereum' || primary === 'Bitcoin';
   const inst = isInstitutionalCurator(r.category);
-  const smallOpp = Math.max(1, Math.round((500 * 0.045 * weeks) / 52));
-  const midOpp = Math.round((5000 * 0.045 * weeks) / 52);
-
-  const small_tier = highGas
-    ? `At ~$500, $${lo}–$${hi} of ${primary} fees eats ${Math.round((lo / 500) * 100)}–${Math.round((hi / 500) * 100)}% of capital — batch actions into 2–3 weekend txs${altChain ? ` or route via ${altChain}` : ''}; expect base-tier eligibility only.`
-    : `At ~$500, ${primary} fees (~$${Math.min(lo, 25)}–$${Math.min(hi, 60)}) stay modest; focus on one clean ${inst ? 'managed vault' : 'core'} position held all ${weeks} weeks for base-tier eligibility.`;
-
-  const mid_tier = inst
-    ? `At ~$5,000, gas is under ~${Math.max(1, Math.round((hi / 5000) * 100))}% of capital; split across two curated vaults${altChain ? ` (including ${altChain})` : ''} to capture points share without whale dilution.`
-    : `At ~$5,000, gas stays under ~${Math.max(1, Math.round((hi / 5000) * 100))}% of capital; split into 2–3 sessions${altChain ? ` across ${primary} and ${altChain}` : ''} for stronger points-per-dollar coverage.`;
-
-  const opportunity_cost = `Locking capital for ${weeks} weeks foregoes ~4.5% baseline yield (~$${smallOpp} on $500, ~$${midOpp} on $5,000), plus smart-contract and withdrawal-queue risk.`;
-
+  const opp = (cap: number): number => Math.max(1, Math.round((cap * BASELINE_YIELD * weeks) / 52));
+  const share = (cap: number): string => `${pctOf((lo / cap) * 100)}\u2013${pctOf((hi / cap) * 100)}%`;
+  const small_tier = hi / 500 > 0.1
+    ? `At ~$500, the plan's ${fee(lo)}\u2013${fee(hi)} of fees is ${share(500)} of capital: batch steps into 2\u20133 transactions${altChain ? ` or run the repeats on ${altChain}` : ''}, and expect base-tier credit only.`
+    : `At ~$500, the plan's ${fee(lo)}\u2013${fee(hi)} of fees is ${share(500)} of capital: hold one clean ${inst ? 'managed-vault' : 'core'} position for all ${weeks} weeks.`;
+  const mid_tier = `At ~$5,000, the same fees are ${share(5000)} of capital: split into 2\u20133 sessions${altChain ? ` across ${primary} and ${altChain}` : ''}${inst ? ' and two curated vaults' : ''} for broader coverage.`;
+  const opportunity_cost = `Locking capital for ${weeks} weeks forgoes ~${round2(BASELINE_YIELD * 100)}% baseline yield (~$${opp(500)} on $500, ~$${opp(5000)} on $5,000), plus contract and withdrawal-queue risk.`;
   return {
-    capital: positionFor(r.tvl_usd),
+    capital: plan.capital,
     cost_lo: lo,
     cost_hi: hi,
+    cost_tier: plan.cost_tier,
     weeks,
-    minutes_per_week: 15,
+    setup_minutes: plan.setup_minutes,
+    minutes_per_week: plan.weekly_minutes,
+    total_hours: plan.total_hours,
     small_tier,
     mid_tier,
     opportunity_cost,
   };
 }
 
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+// ---------------------------------------------------------------- the board
+
+/** The board, plus each row's structured farm plan for the dashboard. */
+export function scoreBoard(snapshot: Snapshot, model: ModelConstants = MODEL): { rows: BoardRow[]; plans: Map<string, FarmPlan> } {
   const peers = peerTable(snapshot, model);
   const stats = categoryStats(snapshot);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
@@ -988,8 +1138,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
   // Above-floor finds: pre-token protocols at or above the floor that pass the watchlist's own
   // product test yet are not on the watchlist (the house rule also drops protocols with a recorded
-  // parent, which the snapshot does not carry). v3 ranked none of them; the floor is a floor,
-  // never a ceiling, so every one is ranked and labelled as its own tier.
+  // parent, which the snapshot does not carry). The floor is a floor, never a ceiling, so every one
+  // is ranked and labelled as its own tier.
   const aboveFloor = snapshot.protocols.filter(
     (p) => !chosen.has(p.slug) && isEarlyCandidate(p) && p.tvl_usd >= snapshot.floor_usd,
   );
@@ -1002,13 +1152,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, peers, model);
-    return { p, v, sig: launchSignal(p, v.age, stats), verdict: farmVerdict(p, v.age, v.implied) };
+    const sig = launchSignal(p, v.age, stats);
+    const plan = farmPlan(p, v.age, { confidence: v.confidence, low: v.impliedLow, high: v.impliedHigh, share: sig.parts.share });
+    return { p, v, sig, plan, verdict: farmVerdict(p, plan, v.implied) };
   });
   const stretched = stretchLaunchSignals(scored.map((s) => s.sig.raw));
   for (let i = 0; i < scored.length; i++) scored[i]!.sig.score = stretched[i]!;
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : 1));
   const watch = new Set(snapshot.watchlist);
-  return scored.map((s, i) => ({
+  const rows: BoardRow[] = scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -1044,8 +1196,125 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     signal_parts: s.sig.parts,
     farm_verdict: s.verdict.text,
     farm_verdict_level: s.verdict.level,
-    farm_steps: farmSteps(s.p, s.v.age),
+    farm_steps: farmSteps(s.plan),
   }));
+  return { rows, plans: new Map(scored.map((s) => [s.p.slug, s.plan])) };
+}
+
+/** The protocols the board ranks, strongest first, with ranks 1..n. */
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+  return scoreBoard(snapshot, model).rows;
+}
+
+// ---------------------------------------------------------------- rank stability (v6)
+//
+// How much does a row's place depend on the fitted weights? The board's own protocols are re-ranked
+// under every combination of {-20%, 0, +20%} on the growth weight, maturity span, size exponent and
+// shrinkage k (3^4 - 1 = 80 perturbed runs; the formula's structure never changes). Each row gets
+// the best and worst rank it reached; the board gets the Spearman correlation of every run with
+// the published order and how many of its top ten stay in the top ten. Pure and deterministic.
+
+/** The relative shift applied to each perturbed weight. */
+export const STABILITY_SHIFT = 0.2;
+
+export interface RowStability {
+  lo: number;
+  hi: number;
+  swing: number;
+  label: 'stable' | 'moderate' | 'sensitive';
+}
+
+export interface Robustness {
+  runs: number;
+  shift_pct: number;
+  weights: string[];
+  mean_spearman: number;
+  min_spearman: number;
+  top10_retention_pct: number;
+  median_swing: number;
+  stable: number;
+  moderate: number;
+  sensitive: number;
+}
+
+/** A row's stability label: the swing allowed grows with rank, since a move from #150 to #156 matters less. */
+function stabilityLabel(rank: number, swing: number): RowStability['label'] {
+  if (swing <= Math.max(2, Math.ceil(0.1 * rank))) return 'stable';
+  if (swing > Math.max(8, Math.ceil(0.35 * rank))) return 'sensitive';
+  return 'moderate';
+}
+
+export function rankStability(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  model: ModelConstants,
+): { rows: Map<string, RowStability>; summary: Robustness } {
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const ps = board.map((r) => index.get(r.slug)!);
+  const base = new Map(board.map((r) => [r.slug, r.rank]));
+  const lo = new Map(base);
+  const hi = new Map(base);
+  const n = ps.length;
+  const top = new Set(board.slice(0, 10).map((r) => r.slug));
+  const f = [1 - STABILITY_SHIFT, 1, 1 + STABILITY_SHIFT];
+  const tables = new Map<number, PeerTable>();
+  const rhos: number[] = [];
+  const kept: number[] = [];
+  for (const a of f) for (const b of f) for (const c of f) for (const d of f) {
+    if (a === 1 && b === 1 && c === 1 && d === 1) continue;
+    const trial: ModelConstants = {
+      ...model,
+      growth_weight: model.growth_weight * a,
+      maturity_span: model.maturity_span * b,
+      size_exponent: model.size_exponent * c,
+      shrinkage_k: model.shrinkage_k * d,
+    };
+    let peers = tables.get(d);
+    if (peers === undefined) {
+      peers = peerTable(snapshot, trial);
+      tables.set(d, peers);
+    }
+    const order = ps
+      .map((p) => ({ slug: p.slug, v: impliedValue(p, snapshot.as_of, peers!, trial).implied }))
+      .sort((x, y) => y.v - x.v || (x.slug < y.slug ? -1 : 1));
+    let d2 = 0;
+    let k = 0;
+    order.forEach((o, i) => {
+      const rank = i + 1;
+      d2 += (rank - base.get(o.slug)!) ** 2;
+      if (rank < lo.get(o.slug)!) lo.set(o.slug, rank);
+      if (rank > hi.get(o.slug)!) hi.set(o.slug, rank);
+      if (i < 10 && top.has(o.slug)) k++;
+    });
+    rhos.push(n > 1 ? 1 - (6 * d2) / (n * (n * n - 1)) : 1);
+    kept.push(k);
+  }
+  const rows = new Map<string, RowStability>();
+  const swings: number[] = [];
+  for (const r of board) {
+    const l = lo.get(r.slug)!;
+    const h = hi.get(r.slug)!;
+    const swing = Math.max(r.rank - l, h - r.rank);
+    swings.push(swing);
+    rows.set(r.slug, { lo: l, hi: h, swing, label: stabilityLabel(r.rank, swing) });
+  }
+  const labels = [...rows.values()].map((s) => s.label);
+  const topN = Math.min(10, n);
+  return {
+    rows,
+    summary: {
+      runs: rhos.length,
+      shift_pct: Math.round(STABILITY_SHIFT * 100),
+      weights: ['growth weight', 'maturity span', 'size exponent', 'shrinkage k'],
+      mean_spearman: round4(rhos.reduce((s, x) => s + x, 0) / Math.max(1, rhos.length)),
+      min_spearman: round4(Math.min(...rhos)),
+      top10_retention_pct: topN === 0 ? 0 : Math.round((kept.reduce((s, x) => s + x, 0) / (kept.length * topN)) * 1000) / 10,
+      median_swing: n === 0 ? 0 : median(swings),
+      stable: labels.filter((x) => x === 'stable').length,
+      moderate: labels.filter((x) => x === 'moderate').length,
+      sensitive: labels.filter((x) => x === 'sensitive').length,
+    },
+  };
 }
 
 /** The already-trading protocols, by market cap: market reference for the dashboard, never ranked. */
@@ -1071,7 +1340,8 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const { model, validation } = fitModel(snapshot, base);
   const peers = peerTable(snapshot, model);
-  const board = buildBoard(snapshot, model);
+  const { rows: board, plans } = scoreBoard(snapshot, model);
+  const stability = rankStability(snapshot, board, model);
   const live = liveRows(snapshot);
   const categories: CategoryMultiple[] = [...peers.byCategory.entries()]
     .map(([category, v]) => ({
@@ -1089,6 +1359,9 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
     model,
     model_version: MODEL_VERSION,
     validation,
+    robustness: stability.summary,
+    verdict_ratios: VERDICT_RATIOS,
+    baseline_yield: BASELINE_YIELD,
     signal_weights: SIGNAL,
     signal_disclaimer: SIGNAL_DISCLAIMER,
     protocols_read: snapshot.protocols.length,
@@ -1103,42 +1376,55 @@ export function buildRadar(snapshot: Snapshot, base: ModelConstants = MODEL): { 
     early_size: board.filter((r) => r.tier === 'early').length,
     above_floor_size: board.filter((r) => r.tier === 'above-floor').length,
     live_size: live.length,
-    rows: board.map((r) => ({
-      rank: r.rank,
-      slug: r.slug,
-      name: r.name,
-      category: r.category,
-      chains: r.chains,
-      tvl_usd: r.tvl_usd,
-      change_7d: r.change_7d,
-      listed_at: r.listed_at,
-      age_days: r.age_days,
-      watchlist: r.watchlist,
-      tier: r.tier,
-      implied_value_usd: r.implied_value_usd,
-      implied_low_usd: r.implied_low_usd,
-      implied_high_usd: r.implied_high_usd,
-      implied_per_tvl: round4(r.implied_value_usd / r.tvl_usd),
-      peer_multiple: r.model.peer_multiple,
-      peer_count: r.model.peer_count,
-      peer_scope: r.model.peer_scope,
-      peer_confidence: r.model.peer_confidence,
-      peer_weight: r.model.peer_weight,
-      peers: r.category === null ? [] : (peers.peersByCategory.get(r.category) ?? []),
-      category_peers: r.category === null ? 0 : (peers.countByCategory.get(r.category) ?? 0),
-      category_median: r.category === null ? null : (peers.medianByCategory.get(r.category) ?? null),
-      growth_factor: r.model.growth_factor,
-      maturity_factor: r.model.maturity_factor,
-      breadth_factor: r.model.breadth_factor,
-      size_factor: r.model.size_factor,
-      peer_ref_tvl_usd: r.model.peer_ref_tvl_usd,
-      farm_budget: farmBudget(r),
-      launch_signal: r.launch_signal,
-      signal_parts: r.signal_parts,
-      farm_verdict: r.farm_verdict,
-      farm_verdict_level: r.farm_verdict_level,
-      farm_steps: r.farm_steps,
-    })),
+    rows: board.map((r) => {
+      const plan = plans.get(r.slug)!;
+      const stab = stability.rows.get(r.slug)!;
+      const risks = stab.label === 'sensitive'
+        ? [...plan.risks, `Rank moves between #${stab.lo} and #${stab.hi} under \u00b1${stability.summary.shift_pct}% weight shifts: its place on the board is model-sensitive.`]
+        : plan.risks;
+      return {
+        rank: r.rank,
+        slug: r.slug,
+        name: r.name,
+        category: r.category,
+        chains: r.chains,
+        tvl_usd: r.tvl_usd,
+        change_7d: r.change_7d,
+        listed_at: r.listed_at,
+        age_days: r.age_days,
+        watchlist: r.watchlist,
+        tier: r.tier,
+        implied_value_usd: r.implied_value_usd,
+        implied_low_usd: r.implied_low_usd,
+        implied_high_usd: r.implied_high_usd,
+        implied_per_tvl: round4(r.implied_value_usd / r.tvl_usd),
+        peer_multiple: r.model.peer_multiple,
+        peer_count: r.model.peer_count,
+        peer_scope: r.model.peer_scope,
+        peer_confidence: r.model.peer_confidence,
+        peer_weight: r.model.peer_weight,
+        peers: r.category === null ? [] : (peers.peersByCategory.get(r.category) ?? []),
+        category_peers: r.category === null ? 0 : (peers.countByCategory.get(r.category) ?? 0),
+        category_median: r.category === null ? null : (peers.medianByCategory.get(r.category) ?? null),
+        growth_factor: r.model.growth_factor,
+        maturity_factor: r.model.maturity_factor,
+        breadth_factor: r.model.breadth_factor,
+        size_factor: r.model.size_factor,
+        peer_ref_tvl_usd: r.model.peer_ref_tvl_usd,
+        stability: stab,
+        farm_budget: farmBudget(r, plan),
+        farm_plan: {
+          steps: plan.steps.map((s) => ({ kind: s.kind, action: s.action, cost: s.cost, time: s.time, tier: s.tier, minutes: s.minutes, weekly: s.weekly })),
+          eligibility: plan.eligibility,
+          risks,
+        },
+        launch_signal: r.launch_signal,
+        signal_parts: r.signal_parts,
+        farm_verdict: r.farm_verdict,
+        farm_verdict_level: r.farm_verdict_level,
+        farm_steps: r.farm_steps,
+      };
+    }),
     live,
   };
   return { board, radar };
